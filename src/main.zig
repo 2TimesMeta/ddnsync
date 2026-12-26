@@ -6,6 +6,7 @@ const version = @import("version.zig").version;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const netif = @import("netif.zig");
+const http = @import("http.zig");
 const ctl = @import("ctl.zig");
 const daemon = @import("daemon.zig");
 const webhook = @import("webhook.zig");
@@ -117,6 +118,20 @@ fn cmdWebhook(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
     const raw = try util.readFile(io, alloc, file_path, max_config_size);
     const hook = try config.parseWebhook(alloc, raw);
     if (hook.url.len == 0) return error.MissingWebhookUrl;
+
+    const TestOptions = struct {
+        timeout_secs: ?u32 = null,
+    };
+    const options = std.json.parseFromSliceLeaky(TestOptions, alloc, raw, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return error.InvalidHttpTimeout;
+    if (options.timeout_secs) |timeout_secs| {
+        if (timeout_secs < 1 or timeout_secs > http.max_timeout_secs) return error.InvalidHttpTimeout;
+        http.configure(timeout_secs, 0);
+    } else {
+        http.configure(http.default_timeout_secs, 0);
+    }
 
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
@@ -271,6 +286,11 @@ fn describeError(err: anyerror) []const u8 {
         error.UnsupportedConfigVersion => "不支持的配置版本",
         error.InvalidInterval => "检测间隔需在 1-36000 秒之间",
         error.InvalidCacheTimes => "服务商核对间隔需在 1-10000 次之间",
+        error.InvalidHttpTimeout => "HTTP 超时需在 1-120 秒之间",
+        error.InvalidHttpRetries => "HTTP 重试次数需在 0-5 次之间",
+        error.InvalidLogLevel => "日志级别只能是 info、warn 或 error",
+        error.InvalidLogMaxKb => "日志单文件上限需在 0-4096 KB 之间",
+        error.InvalidLogKeep => "日志保留份数需在 0-9 份之间",
         error.UnsupportedProvider => "不支持的 DNS 服务商",
         error.MissingEntryId => "配置项缺少 ID",
         error.DuplicateEntryId => "配置项 ID 重复",
@@ -398,6 +418,11 @@ fn describeError(err: anyerror) []const u8 {
         error.NoIpFamilyEnabled => "至少启用 IPv4 或 IPv6 之一",
         error.InvalidWebhookUrl => "Webhook URL 格式不正确",
         error.InvalidWebhookHeaders => "Webhook 请求头格式不正确",
+        error.InvalidWebhookMethod => "Webhook 方法只能是 auto、GET 或 POST",
+        error.InvalidWebhookBodyForGet => "Webhook 方法为 GET 时正文必须为空",
+        error.InvalidWebhookFailureThreshold => "Webhook 失败通知阈值需在 1-100 次之间",
+        error.InvalidWebhookRetryCount => "Webhook 重试次数需在 0-5 次之间",
+        error.InvalidWebhookRetryDelay => "Webhook 重试间隔需在 0-60 秒之间",
         error.InvalidConfig => "配置格式不正确",
         error.SyntaxError => "JSON 语法错误",
         error.UnexpectedEndOfInput => "JSON 内容不完整",

@@ -129,6 +129,12 @@ const PreparedRequest = struct {
     }
 };
 
+fn resolveMethod(webhook: *const config.Webhook) std.http.Method {
+    if (std.ascii.eqlIgnoreCase(webhook.method, "get")) return .GET;
+    if (std.ascii.eqlIgnoreCase(webhook.method, "post")) return .POST;
+    return if (webhook.body.len > 0) .POST else .GET;
+}
+
 fn prepareRequest(
     alloc: Allocator,
     webhook: *const config.Webhook,
@@ -172,8 +178,9 @@ fn prepareRequest(
         else => {},
     }
 
-    const is_post = body.len > 0;
-    if (is_post) {
+    const method = resolveMethod(webhook);
+    const is_post = method == .POST;
+    if (is_post and body.len > 0) {
         const has_ct = if (configured_headers) |map| hasContentType(map) else false;
         if (!has_ct) {
             const content_type = if (isValidJson(alloc, body))
@@ -185,11 +192,108 @@ fn prepareRequest(
     }
 
     return .{
-        .method = if (is_post) .POST else .GET,
+        .method = method,
         .url = url,
         .body = body,
         .headers = headers,
     };
+}
+
+const TriggerDecision = enum { skip, send };
+
+fn evaluateTrigger(
+    webhook: *const config.Webhook,
+    data: EntryData,
+    runtime: *Runtime,
+    logger: ?*Logger,
+) TriggerDecision {
+    if (webhook.url.len == 0) return .skip;
+    if (data.ipv4_status == .nothing and data.ipv6_status == .nothing) return .skip;
+
+    const any_failed = data.ipv4_status == .failed or data.ipv6_status == .failed;
+    if (any_failed) {
+        runtime.fail_count += 1;
+        if (runtime.fail_count != webhook.failure_threshold) {
+            if (logger) |log| {
+                if (webhook.notify_on_failure) {
+                    log.info("Webhook delayed until failure count reaches {d} (current {d})", .{
+                        webhook.failure_threshold,
+                        runtime.fail_count,
+                    });
+                }
+            }
+            return .skip;
+        }
+        if (!webhook.notify_on_failure) {
+            if (logger) |log| log.info("Webhook failure notifications disabled", .{});
+            return .skip;
+        }
+        return .send;
+    }
+
+    runtime.fail_count = 0;
+    if (!webhook.notify_on_success) {
+        if (logger) |log| log.info("Webhook success notifications disabled", .{});
+        return .skip;
+    }
+    return .send;
+}
+
+fn sleepRetry(io: Io, seconds: u32) bool {
+    if (seconds == 0) return true;
+    Io.sleep(io, Io.Duration.fromSeconds(@as(i64, @intCast(seconds))), .awake) catch return false;
+    return true;
+}
+
+fn sendWithRetry(
+    io: Io,
+    client: *std.http.Client,
+    alloc: Allocator,
+    webhook: *const config.Webhook,
+    request: *const PreparedRequest,
+    logger: ?*Logger,
+) void {
+    const attempts = webhook.retry_count + 1;
+    var attempt: u32 = 0;
+    while (attempt < attempts) {
+        attempt += 1;
+        const payload: ?[]const u8 = if (request.method == .POST) request.body else null;
+        const response = http.requestOnce(
+            client,
+            alloc,
+            request.method,
+            request.url,
+            request.headers.items,
+            payload,
+        ) catch |err| {
+            if (attempt < attempts and http.isRetryableError(err)) {
+                if (logger) |log| {
+                    log.warn("Webhook attempt {d}/{d} failed: {s}", .{ attempt, attempts, @errorName(err) });
+                }
+                if (!sleepRetry(io, webhook.retry_delay_secs)) return;
+                continue;
+            }
+            if (logger) |log| log.err("Webhook request failed: {s}", .{@errorName(err)});
+            return;
+        };
+
+        const status = response.status;
+        alloc.free(response.body);
+        alloc.free(response.headers);
+        if (status >= 200 and status < 300) {
+            if (logger) |log| log.info("Webhook sent (HTTP {d})", .{status});
+            return;
+        }
+        if (attempt < attempts and http.isRetryableStatus(status)) {
+            if (logger) |log| {
+                log.warn("Webhook attempt {d}/{d} returned HTTP {d}", .{ attempt, attempts, status });
+            }
+            if (!sleepRetry(io, webhook.retry_delay_secs)) return;
+            continue;
+        }
+        if (logger) |log| log.warn("Webhook returned HTTP {d}", .{status});
+        return;
+    }
 }
 
 pub fn maybeSend(
@@ -201,44 +305,13 @@ pub fn maybeSend(
     runtime: *Runtime,
     logger: ?*Logger,
 ) !void {
-    if (webhook.url.len == 0) return;
-    if (data.ipv4_status == .nothing and data.ipv6_status == .nothing) return;
-
-    const any_failed = data.ipv4_status == .failed or data.ipv6_status == .failed;
-    if (any_failed) {
-        runtime.fail_count += 1;
-        if (runtime.fail_count != 3) {
-            if (logger) |log| {
-                log.info("Webhook delayed until failure count reaches 3 (current {d})", .{runtime.fail_count});
-            }
-            return;
-        }
-    } else {
-        runtime.fail_count = 0;
-    }
+    if (evaluateTrigger(webhook, data, runtime, logger) == .skip) return;
 
     const timestamp = try std.fmt.allocPrint(alloc, "{d}", .{Io.Timestamp.now(io, .real).toSeconds()});
     var request = try prepareRequest(alloc, webhook, data, timestamp);
     defer request.deinit(alloc);
 
-    var response = http.request(
-        client,
-        alloc,
-        request.method,
-        request.url,
-        request.headers.items,
-        if (request.body.len > 0) request.body else null,
-    ) catch |err| {
-        if (logger) |log| log.err("Webhook request failed: {s}", .{@errorName(err)});
-        return;
-    };
-
-    if (response.status >= 200 and response.status < 300) {
-        if (logger) |log| log.info("Webhook sent (HTTP {d})", .{response.status});
-    } else {
-        if (logger) |log| log.warn("Webhook returned HTTP {d}", .{response.status});
-    }
-    _ = &response;
+    sendWithRetry(io, client, alloc, webhook, &request, logger);
 }
 
 /// Send a single webhook request with deterministic sample values. This does not
@@ -255,13 +328,13 @@ pub fn sendTest(
     defer request.deinit(alloc);
 
     const started = Io.Timestamp.now(io, .real).toMilliseconds();
-    const response = try http.request(
+    const response = try http.requestOnce(
         client,
         alloc,
         request.method,
         request.url,
         request.headers.items,
-        if (request.body.len > 0) request.body else null,
+        if (request.method == .POST) request.body else null,
     );
     const elapsed = Io.Timestamp.now(io, .real).toMilliseconds() - started;
     return .{
@@ -355,4 +428,71 @@ test "webhook test request without body uses GET and keeps configured headers" {
 test "webhook trigger guard" {
     try std.testing.expectEqualStrings("未改变", statusText(.unchanged));
     try std.testing.expectEqualStrings("成功", statusText(.success));
+}
+
+test "webhook explicit method overrides body-based selection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const post = try config.parseWebhook(
+        alloc,
+        "{\"url\":\"https://example.com/hook\",\"method\":\"post\",\"body\":\"\",\"headers\":{}}",
+    );
+    var post_request = try prepareRequest(alloc, &post, test_entry_data, "1700000000");
+    defer post_request.deinit(alloc);
+    try std.testing.expectEqual(std.http.Method.POST, post_request.method);
+    try std.testing.expectEqualStrings("", post_request.body);
+    try std.testing.expectEqual(@as(usize, 0), post_request.headers.items.len);
+
+    const get = try config.parseWebhook(
+        alloc,
+        "{\"url\":\"https://example.com/hook\",\"method\":\"get\",\"body\":\"\",\"headers\":{}}",
+    );
+    var get_request = try prepareRequest(alloc, &get, test_entry_data, "1700000000");
+    defer get_request.deinit(alloc);
+    try std.testing.expectEqual(std.http.Method.GET, get_request.method);
+
+    const auto = try config.parseWebhook(
+        alloc,
+        "{\"url\":\"https://example.com/hook\",\"body\":\"plain\",\"headers\":{}}",
+    );
+    var auto_request = try prepareRequest(alloc, &auto, test_entry_data, "1700000000");
+    defer auto_request.deinit(alloc);
+    try std.testing.expectEqual(std.http.Method.POST, auto_request.method);
+    try std.testing.expectEqualStrings("application/x-www-form-urlencoded", auto_request.headers.items[0].value);
+}
+
+test "webhook trigger uses configured threshold and event switches" {
+    const webhook = config.Webhook{
+        .url = "https://example.com/hook",
+        .failure_threshold = 3,
+    };
+    const failed = EntryData{ .ipv4_status = .failed };
+    const succeeded = EntryData{ .ipv4_status = .success };
+    const unchanged = EntryData{};
+    var runtime = Runtime{};
+
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&webhook, unchanged, &runtime, null));
+    try std.testing.expectEqual(@as(u32, 0), runtime.fail_count);
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&webhook, failed, &runtime, null));
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&webhook, failed, &runtime, null));
+    try std.testing.expectEqual(TriggerDecision.send, evaluateTrigger(&webhook, failed, &runtime, null));
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&webhook, failed, &runtime, null));
+    try std.testing.expectEqual(TriggerDecision.send, evaluateTrigger(&webhook, succeeded, &runtime, null));
+    try std.testing.expectEqual(@as(u32, 0), runtime.fail_count);
+
+    var no_success = webhook;
+    no_success.notify_on_success = false;
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&no_success, succeeded, &runtime, null));
+
+    var no_failure = webhook;
+    no_failure.notify_on_failure = false;
+    runtime.fail_count = 0;
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&no_failure, failed, &runtime, null));
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&no_failure, failed, &runtime, null));
+    try std.testing.expectEqual(TriggerDecision.skip, evaluateTrigger(&no_failure, failed, &runtime, null));
+    try std.testing.expectEqual(@as(u32, 3), runtime.fail_count);
+    try std.testing.expectEqual(TriggerDecision.send, evaluateTrigger(&no_failure, succeeded, &runtime, null));
+    try std.testing.expectEqual(@as(u32, 0), runtime.fail_count);
 }

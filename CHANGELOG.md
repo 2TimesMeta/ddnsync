@@ -9,6 +9,10 @@
 - 补充 16 家新服务商的签名单测与独立 mock 端到端验证，对 22 家服务商执行本地 mock 回归，并在 TX-AX6000 上完成目标机 mock 验证。
 - 修复通过网卡获取 IPv6 失败的问题：`getifaddrs` 返回的 `ifa_flags` 是接口标志，不能当作 IFA 地址状态过滤；IPv6 枚举改用 `/proc/net/if_inet6` 的地址状态并保留回退，网卡列表优先显示全局单播地址。
 - 新增 `webhook test --file PATH`，与生产通知共用请求构造规则，使用固定示例值发送单次测试并返回 HTTP 状态、方法、耗时与 `delivered`。
+- 新增全局 HTTP 超时与自动重试：默认单次 20 秒、GET/HEAD 重试 1 次；仅对 GET/HEAD 在传输错误、超时与 408/425/429/5xx 后重试，Callback 与 Webhook 不参与通用重试。Webhook 测试可通过输入中的 `timeout_secs` 指定超时。
+- DNS 条目新增 `enabled` 开关，停用条目保留配置但跳过检测、同步与通知；旧配置缺少该字段时默认为启用。
+- 日志新增 `log_level`、`log_max_kb`、`log_keep`，支持级别过滤与自动轮转，默认保留最近 2 份备份；KoolCenter 插件清空日志时一并清理轮转文件。
+- Webhook 新增 `method`、`failure_threshold`、`retry_count`、`retry_delay_secs`、`notify_on_success`、`notify_on_failure`，支持显式 GET/POST、可配置失败阈值、事件开关与发送重试；测试请求保持单次发送。
 
 ## 0.2.0
 

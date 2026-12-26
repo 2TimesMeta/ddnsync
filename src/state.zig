@@ -11,6 +11,7 @@ pub const FamilyState = struct {
 
 pub const EntryState = struct {
     id: []const u8,
+    enabled: bool = true,
     name: []const u8 = "",
     provider: []const u8 = "",
     ipv4: FamilyState = .{},

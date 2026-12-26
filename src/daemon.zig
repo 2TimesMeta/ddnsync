@@ -7,6 +7,7 @@ const ctl = @import("ctl.zig");
 const util = @import("util.zig");
 const Logger = @import("logger.zig").Logger;
 const detect = @import("detect.zig");
+const http = @import("http.zig");
 const providers = @import("providers.zig");
 const webhook = @import("webhook.zig");
 const version = @import("version.zig").version;
@@ -58,6 +59,8 @@ pub fn run(
         logger.err("Failed to load config {s}: {s}", .{ config_path, @errorName(err) });
         return err;
     };
+    logger.configure(current_cfg.log_level, current_cfg.log_max_kb, current_cfg.log_keep);
+    http.configure(current_cfg.http_timeout_secs, current_cfg.http_retries);
     var rt = try initRuntime(arena.allocator(), current_cfg.dns.len);
 
     var shared = ctl.Shared{};
@@ -83,6 +86,8 @@ pub fn run(
                     current_cfg = new_cfg;
                     rt = new_rt;
                     countdown = 0;
+                    logger.configure(current_cfg.log_level, current_cfg.log_max_kb, current_cfg.log_keep);
+                    http.configure(current_cfg.http_timeout_secs, current_cfg.http_retries);
                     logger.info("Configuration reloaded", .{});
                     writeState(io, gpa, state_path, started_at, current_cfg, rt) catch |err| {
                         logger.warn("Failed to write state after reload: {s}", .{@errorName(err)});
@@ -141,6 +146,8 @@ fn runCycle(
     const cycle_alloc = cycle_arena.allocator();
 
     for (cfg.dns, 0..) |entry, index| {
+        if (!entry.enabled) continue;
+
         var data = webhook.EntryData{
             .ipv4_domains = entry.ipv4.domains,
             .ipv6_domains = entry.ipv6.domains,
@@ -329,6 +336,7 @@ fn writeState(
     for (cfg.dns, 0..) |entry, index| {
         try entries.append(alloc, .{
             .id = entry.id,
+            .enabled = entry.enabled,
             .name = entry.name,
             .provider = entry.provider,
             .ipv4 = familyState(rt[index].v4),

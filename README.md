@@ -14,7 +14,10 @@ DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，�
 - **Cloudflare**：支持 API Token 或 Global API Key（邮箱 + Key）认证；自动探测 Zone，也可手动填写 `zone_id`。
 - **特殊接入**：自定义 Callback 可按 IP 变化调用任意 HTTP 接口；Namecheap 与 Dynadot 使用官方动态 DNS 密码接口；Eranet／时代互联／Tnet.hk 使用域名级 API Key。
 - **调度**：按 `interval_secs` 检测 IP；IP 变化时立即更新，IP 未变化时每 `cache_times` 次检测向服务商核对一次。
-- **Webhook**：支持占位符、GET / POST、自定义请求头，失败连续达到第 3 次时触发通知；`webhook test` 可用指定配置发送一次测试请求。
+- **DNS 条目开关**：每个条目可独立启用或暂停；暂停后保留配置，但跳过检测、同步与通知。
+- **HTTP 请求控制**：可配置单次请求超时（1–120 秒）与读取请求重试次数（0–5 次）；仅 GET / HEAD 请求自动重试，Webhook 使用独立的重试策略。
+- **Webhook**：支持占位符、GET / POST、自定义请求头、独立失败阈值、成功/失败事件开关与发送重试；`webhook test` 可用指定配置发送一次测试请求。
+- **日志控制**：内核日志支持 `info` / `warn` / `error` 级别过滤、单文件大小上限与轮转保留份数。
 - **热重载**：保存配置时通过控制面通知守护进程重新加载，无需重启进程。
 - **控制面**：Unix domain socket，控制命令与状态均为 JSON；不监听任何 TCP / UDP 端口。
 - **安全写入**：配置文件 `0600`、运行时目录 `0700`、控制 socket `0600`；`config get` 会把凭据中的密钥字段替换为 `********`，`config set` 遇到该掩码时保留旧值。
@@ -67,7 +70,7 @@ ddnsync ctl status|update|reload [--runtime-dir PATH]
 | `config set --file PATH` | 校验并保存配置；自动补充新 DNS 条目的 `id`，合并掩码密钥，并在守护进程运行时通知热重载。 |
 | `providers` | 返回服务商元数据（`credential_fields`、`supports_ttl`、`ttl_min`、`ttl_max`、`ttl_help` 等）和 IP 获取方式，供界面动态渲染表单。 |
 | `interfaces` | 返回当前可用网卡地址（IPv4 / IPv6）。 |
-| `webhook test --file PATH` | 读取 `{url, body, headers}` 并发送一次测试请求；不修改配置或运行状态，返回 `delivered`、HTTP 状态、方法与耗时。 |
+| `webhook test --file PATH` | 读取与 Webhook 配置相同结构的 JSON（可附加 `timeout_secs`）并发送一次测试请求；不修改配置或运行状态，返回 `delivered`、HTTP 状态、方法与耗时。 |
 | `run` | 前台运行守护进程；启动时立即执行一轮检测。 |
 | `ctl status` | 返回 `{ok, running, state}`；守护进程未运行时读取上次的状态文件。 |
 | `ctl update` | 请求守护进程立即执行一轮检测与同步。 |
@@ -94,9 +97,15 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
   "version": 1,
   "interval_secs": 300,
   "cache_times": 5,
+  "http_timeout_secs": 20,
+  "http_retries": 1,
+  "log_level": "info",
+  "log_max_kb": 512,
+  "log_keep": 2,
   "dns": [
     {
       "id": "0123456789abcdef",
+      "enabled": true,
       "name": "家庭宽带",
       "provider": "cloudflare",
       "credentials": {
@@ -127,10 +136,18 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
   "webhook": {
     "url": "",
     "body": "",
-    "headers": {}
+    "headers": {},
+    "method": "auto",
+    "failure_threshold": 3,
+    "retry_count": 0,
+    "retry_delay_secs": 2,
+    "notify_on_success": true,
+    "notify_on_failure": true
   }
 }
 ```
+
+新增的 HTTP、日志与 Webhook 可靠性字段均可省略，省略时使用默认值；现有版本 `1` 配置无需迁移。
 
 ### 字段规则
 
@@ -138,10 +155,16 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 | --- | --- |
 | `interval_secs` | 检测间隔，1–36000 秒。守护进程每秒检查一次计数，到 0 时执行一轮。 |
 | `cache_times` | 1–10000 次。IP 未变化时，每检测这么多次向服务商核对一次；IP 变化或首次检测会立即调用服务商。 |
+| `http_timeout_secs` | 单次 HTTP 请求的总超时，默认 20 秒，范围 1–120 秒。覆盖 URL 检测、服务商 API、Callback 与 Webhook 请求；Webhook 测试可用测试输入中的 `timeout_secs` 覆盖本次超时。 |
+| `http_retries` | 通用 GET / HEAD 自动重试次数，默认 1，范围 0–5。每次重试等待 1 秒；POST / PUT / PATCH 等不会自动重试，详见下文。 |
+| `log_level` | `info`、`warn` 或 `error`，默认 `info`。低于所选级别的内核日志会被丢弃；插件脚本操作日志不受影响。 |
+| `log_max_kb` | 单文件大小上限，默认 512，范围 0–4096 KB；`0` 表示不轮转。 |
+| `log_keep` | 轮转旧日志保留份数，默认 2，范围 0–9；`0` 表示不保留旧日志。 |
 | `dns[].id` | 手写配置时必须提供且唯一；通过界面或 `config set --file` 保存的新条目会自动生成。 |
-| `dns[].provider` | 支持 `cloudflare`、`aliyun`、`tencentcloud`、`dnspod`、`huaweicloud`、`baiducloud`。 |
+| `dns[].enabled` | 是否执行该条目，默认 `true`。设为 `false` 时保留配置但跳过检测、同步和通知；停用条目仍会校验服务商、凭据与已启用协议族的配置。 |
+| `dns[].provider` | 服务商标识，支持的 22 家服务商见下文“服务商凭据”与各服务商小节。 |
 | `dns[].ttl` | `0` 或服务商允许的秒数。`0` 表示自动/沿用当前记录（各服务商语义见下表）。 |
-| `ipv4.enable` / `ipv6.enable` | 每个条目至少启用一个协议族。 |
+| `ipv4.enable` / `ipv6.enable` | 启用的条目至少启用一个协议族；停用条目允许两个协议族都关闭。 |
 | `ipv4.get` / `ipv6.get` | `interface`、`url` 或 `command`。 |
 | `interface` | `get=interface` 时必填，例如 `ppp0`、`br0`。 |
 | `url` | `get=url` 时必填，必须是 `http://` 或 `https://` 地址；响应文本中提取第一个合法 IP。 |
@@ -149,8 +172,29 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 | `domains` | 每个已启用协议族至少一个域名。域名最长 253 个字符，每个标签最长 63 个字符，只允许 ASCII 字母、数字、`-`、`_`、`.`，且不能以点开头或结尾，至少要有一个点。 |
 | `webhook.url` | 可留空；非空时必须是 `http://` 或 `https://` 地址。可以在 URL 和正文中使用占位符。 |
 | `webhook.headers` | 值为字符串的对象。保存前请确认请求头名称合法、没有重复。 |
+| `webhook.method` | `auto`（默认）、`get` 或 `post`。`auto` 根据正文是否为空选择 GET / POST；显式 `get` 时正文必须为空。 |
+| `webhook.failure_threshold` | 连续失败达到该次数时发送一次失败通知，默认 3，范围 1–100。 |
+| `webhook.retry_count` | Webhook 发送失败后的额外重试次数，默认 0，范围 0–5。 |
+| `webhook.retry_delay_secs` | 每次 Webhook 重试前的等待时间，默认 2 秒，范围 0–60 秒。 |
+| `webhook.notify_on_success` | 成功更新时是否发送通知，默认 `true`。 |
+| `webhook.notify_on_failure` | 连续失败达到阈值时是否发送通知，默认 `true`。 |
 | 密钥字段 | 服务商元数据中标记为敏感（`secret=true`）的凭据字段，例如 `api_token`、`api_key`、`secret_api_key`、`access_key_secret`、`security_token`、`secret_key`、`token`、`secret_access_key`、`personal_access_token`、`ddns_password` 等。`config get` 把这些字段替换为 `********`；保存时这个掩码代表“保持原值”，空字符串代表清除。 |
 | `api_base`（高级） | 可选，覆盖服务商 API 基址。用于专用接入点或本地 mock 测试；生产环境应使用 HTTPS 且只指向可信地址。 |
+
+### HTTP 超时与重试
+
+- `http_timeout_secs` 是单次 HTTP 请求（DNS 解析、连接、TLS、发送请求、读取响应头与正文）的总时限，默认 20 秒，范围 1–120 秒。
+- `http_retries` 是通用自动重试次数，默认 1，范围 0–5。仅 GET 与 HEAD 请求按该策略重试；POST、PUT、PATCH 等方法不会自动重试，每次重试等待 1 秒。
+- 自动重试发生在可重试的传输错误（如连接失败、超时、响应读取中断）以及 HTTP `408`、`425`、`429`、`5xx` 响应之后。URL / 主机名无效、TLS 初始化失败、内存不足与任务取消等错误不会重试。
+- 重试沿用相同的 `http_timeout_secs`，因此最坏耗时为 `(http_retries + 1) × http_timeout_secs + http_retries` 秒。
+- URL 检测与服务商 HTTP 请求使用通用策略。部分服务商的更新接口本身使用 GET，因此也会自动重试；这些更新会把记录设置为当前 IP，属于幂等操作。Callback 与 Webhook 明确不参与通用自动重试：Callback 只发送一次并应用超时，Webhook 使用自己的重试配置。
+
+### 日志级别与轮转
+
+- `log_level` 控制内核 `INFO` / `WARN` / `ERROR` 日志的最低输出级别，默认 `info`。被过滤的日志不会写入文件或显示在日志弹窗中；KoolCenter 脚本自己写入的启停记录不受影响。
+- `log_max_kb` 默认 512，范围 0–4096；`0` 表示不轮转。守护进程每次写入前检查当前文件长度：当前文件非空、且加入新行后会超过上限时先轮转。
+- `log_keep` 默认 2，范围 0–9。轮转文件依次为 `<日志路径>.1`、`.2`……；超过保留份数的旧文件会被删除。`log_keep=0` 时超过上限会删除当前日志并重建。
+- 日志文件由 `--log` 指定（插件为 `/tmp/upload/ddnsync_log.txt`）。`/tmp` 通常是内存文件系统，长期运行建议保留适量份数并开启上限。日志设置保存后会随配置热重载立即生效。
 
 ### 服务商凭据
 
@@ -393,6 +437,7 @@ TTL 规则：
 凭据：`url`（必填）；可选 `method`（GET/POST）、`body`、`headers`（JSON 字符串对象）。
 
 - 这是更新流程本身，不是 DNS 服务商：每个域名按检测到的地址各发送一次 HTTP 请求，HTTP 2xx 视为成功。它与全局 Webhook 不同，后者只在更新完成后发送通知。
+- Callback 不参与全局 HTTP 自动重试，只应用 `http_timeout_secs`；这可以避免一次 IP 同步触发重复回调。URL 检测与服务商请求的重试策略见“HTTP 超时与重试”。
 - URL、请求体和请求头值支持占位符 `#{ip}`、`#{domain}`、`#{type}`、`#{ttl}`、`#{family}`、`#{timestamp}`；URL 中的占位符会进行百分号编码，请求体与请求头按原文写入。
 - `method` 留空时根据 `body` 是否为空自动选择 GET 或 POST；POST 正文非空且未显式指定 `Content-Type` 时，合法 JSON 使用 `application/json`，否则使用 `application/x-www-form-urlencoded`。
 - 由于守护进程要求每个启用的协议族至少配置一个域名，Callback 仍需为 IPv4/IPv6 填写域名；每个域名会单独触发请求。
@@ -400,9 +445,11 @@ TTL 规则：
 
 ### Webhook
 
-每个 DNS 条目维护自己的失败计数。DNS 记录实际更新成功会触发通知；存在失败时连续失败计数递增，只有达到第 3 次时才发送，成功结果会把计数清零。单独的“记录无变化”不会触发通知；如果同一轮里另一个协议族更新成功，未变化的协议族在占位符中会得到“未改变”。
+每个 DNS 条目维护自己的连续失败计数。存在失败时计数递增，只有达到 `webhook.failure_threshold`（默认 3）时才发送一次失败通知；DNS 记录实际更新成功会清零计数。单独的“记录无变化”不会触发通知；如果同一轮里另一个协议族更新成功，未变化的协议族在占位符中会得到“未改变”。只要本轮存在失败，就按失败事件处理，即使另一个协议族更新成功；如果两个协议族都没有变化，则不发送。
 
-- `webhook.body` 为空时发送 **GET**；非空时发送 **POST**。
+- **通知事件**：`webhook.notify_on_success` 与 `webhook.notify_on_failure` 分别控制成功与失败通知，默认都开启。关闭对应开关后不发送该事件的通知，但连续失败计数仍会更新，成功仍会将其清零。
+- **发送方式**：`webhook.method` 为 `auto`（默认）、`get` 或 `post`。`auto` 在正文为空时发送 GET、非空时发送 POST；`post` 始终发送 POST，允许空正文；`get` 始终发送 GET，此时 `webhook.body` 必须为空，否则配置校验失败。
+- **重试**：`webhook.retry_count` 是发送失败后的额外重试次数（默认 0，范围 0–5），`webhook.retry_delay_secs` 是每次重试前的等待秒数（默认 2，范围 0–60）。连接失败、超时以及 HTTP `408`、`425`、`429`、`5xx` 会按策略重试，其他状态码立即结束。每次尝试都使用 `http_timeout_secs`；Webhook 不参与全局 GET 自动重试，测试请求也只发送一次。
 - POST 的正文是合法 JSON 且请求头未手动指定 `Content-Type` 时，自动设置 `application/json`；否则设置 `application/x-www-form-urlencoded`。
 - 可在 URL、正文中使用以下占位符：
 
@@ -413,18 +460,19 @@ TTL 规则：
 | `#{ipv4Domains}` / `#{ipv6Domains}` | 该协议族本次涉及的域名，英文逗号分隔 |
 | `#{timestamp}` | Unix 时间戳（秒） |
 
-Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中已经包含 `Content-Type`，后端不会覆盖。
+Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求头中已经包含 `Content-Type`，后端不会覆盖。
 
-`ddnsync webhook test --file PATH` 使用相同的 URL、正文、请求头和 `Content-Type` 规则发送一次测试请求。测试占位符使用固定示例值：IPv4 `203.0.113.10`、IPv6 `2001:db8::10`、域名 `test.example.com`、结果 `成功`，`#{timestamp}` 使用当前时间。测试结果以 JSON 返回，包含 `delivered`（HTTP 2xx 时为 `true`）、`status`、`method` 与 `duration_ms`；网络错误或非法输入时 `ok=false`。该命令不读写守护进程状态，也不会保存配置。
+`ddnsync webhook test --file PATH` 使用与配置中 `webhook` 相同的对象结构，并接受可选字段 `timeout_secs`（1–120，默认 20）作为本次测试的超时；URL、正文、`method`、请求头和 `Content-Type` 规则与正式通知共用。测试始终只发送一次，不使用 `retry_count` / `retry_delay_secs`，也不检查 `failure_threshold` 与 `notify_on_*` 事件开关。测试占位符使用固定示例值：IPv4 `203.0.113.10`、IPv6 `2001:db8::10`、域名 `test.example.com`、结果 `成功`，`#{timestamp}` 使用当前时间。测试结果以 JSON 返回，包含 `delivered`（HTTP 2xx 时为 `true`）、`status`、`method` 与 `duration_ms`；网络错误或非法输入时 `ok=false`。该命令不读写守护进程状态，也不会保存配置。
 
 ## 运行时
 
 - 守护进程是单进程前台程序，启动时立即执行一轮，之后每秒检查控制标志和倒计时。
 - 控制面位于 `<runtime-dir>/control.sock`。每个连接发送一行命令（`status` / `update` / `reload` / `ping`），响应为一行 JSON；权限 `0600`，运行时目录权限 `0700`。
-- 状态文件位于 `<runtime-dir>/state.json`，包含版本、PID、启动/更新时间、检测间隔和每个条目的最近 IP、结果、错误信息和时间戳。
-- 日志为纯文本，每行以 UTC 时间开头，级别包括 `INFO`、`WARN`、`ERROR`；不会输出凭据。
+- 状态文件位于 `<runtime-dir>/state.json`，包含版本、PID、启动/更新时间、检测间隔和每个条目的启用状态、最近 IP、结果、错误信息和时间戳。
+- 停用的 DNS 条目仍保留在状态文件和页面列表中，但每轮循环会直接跳过检测与同步。
+- 日志为纯文本，每行以 UTC 时间开头，级别包括 `INFO`、`WARN`、`ERROR`；不会输出凭据。日志按 `log_level` 过滤，并按 `log_max_kb` / `log_keep` 轮转，旧文件以 `.1` 等后缀保留。
 - 启动时会删除旧的 `control.sock`，避免上次进程被强杀后 socket 残留导致无法启动。
-- 配置热重载会清空各条目的运行时状态并立即重新检测；服务商记录不会被删除。
+- 配置热重载会清空各条目的运行时状态并立即重新检测启用的条目；服务商记录不会被删除。
 - 当前没有单实例文件锁；请由服务管理器（插件使用 `start-stop-daemon` 或 `perp`）保证只运行一个实例。
 
 ## 服务商路线图
@@ -445,8 +493,9 @@ Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中�
 - 腾讯云 EdgeOne 只支持 `full`（NS 接入）站点；阿里云 ESA 不支持 CNAME 接入站点，其 `A/AAAA` 记录同时保存两个地址族；雨云不支持使用自定义 NS 的域名。
 - Callback 不是 DNS 服务商，只发送自定义 HTTP 请求；它要求每个启用的协议族至少填写一个域名，TTL 仅作为变量传递。
 - `url` 检测和 HTTPS API 请求使用系统根证书。Zig 会读取常见的 `/etc/ssl/certs/ca-certificates.crt`；证书过期或缺失时请求会失败。
-- 未实现跳过证书校验、绑定指定出口网卡、自定义 IPv6 提取正则、代理设置与可配置 HTTP 超时。
-- 日志暂无自动轮转；KoolCenter 插件在每次启停/重载操作前会清空插件日志。
+- 未实现跳过证书校验、绑定指定出口网卡、自定义 IPv6 提取正则与 HTTP 代理。
+- HTTP 超时与自动重试目前是全局设置，不能按服务商单独覆盖；自动重试只作用于 GET / HEAD，写在 POST / PUT / PATCH 的请求不会自动重试。
+- 日志轮转由守护进程的下一次写入触发；插件脚本会直接向同一日志文件追加操作记录。KoolCenter 插件在每次启停/重载前会清空当前日志及轮转备份。
 - 仅支持配置版本 `1`。
 
 ## 验证状态
@@ -455,7 +504,9 @@ Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中�
 - 使用独立实现的签名校验 mock 服务，对 P2 的 16 家服务商完成端到端验证：A/AAAA 查询、更新已有记录、创建新记录、TTL 处理、请求头与响应头处理，以及 Callback 的 GET/POST、占位符和请求头处理。
 - Cloudflare 与 P1 新增的五家服务商也通过本地 mock 完成更新、创建、TTL 和地址未变化跳过验证；核心 HTTP 响应头改动后，对五家 P1 服务商执行了更新与地址未变化跳过回归，并对 Cloudflare 执行了更新与 Webhook 回归。
 - `0.3.0` 的 aarch64 构建已安装到 TX-AX6000（MTK 平台），并通过本地 mock 对 22 家服务商完成目标机端到端验证：22 个 IPv4 条目与 20 个启用的 IPv6 条目全部成功，Callback 收到对应请求；验证使用独立 mock 环境，不覆盖目标机现有生产配置。armv7 构建已完成但不具备 armv7 设备，未做实机运行验证。
-- Webhook 测试命令及插件包装已在本地和 TX-AX6000 上验证 HTTP 2xx、非 2xx、连接被拒绝、空 URL 与 20 秒超时路径，测试过程不修改运行配置。
+- 新增的可靠性设置通过单元测试与本地 mock 验证：配置默认值与边界、旧配置兼容、日志级别过滤与轮转保留份数、GET 5xx 自动重试、POST 5xx 不重试、401 不重试、超时后复用客户端、Webhook 独立重试与单次测试超时；页面 Playwright 覆盖条目停用/恢复、HTTP/日志配置、Webhook 方法/阈值/重试/事件开关与测试表单。
+- 新增可靠性功能也在 TX-AX6000 上使用独立临时配置与临时运行目录验证：停用条目不触发 Callback、日志轮转生成 `.1` 备份、`log_level=error` 过滤信息日志、正式 Webhook 首次 HTTP 500 后按配置重试成功；Webhook 测试经真实 `_api` 覆盖 GET、显式 POST、401、连接被拒绝、2 秒超时与参数校验。临时文件已清理，现有生产配置未被修改。
+- Webhook 测试命令与插件 `webhook_test` 接口已在 TX-AX6000 上验证 HTTP 2xx、非 2xx、连接被拒绝、空 URL 与超时路径，测试过程不修改运行配置（超时时间由请求参数或配置决定）。
 - 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
 
 ## 与 KoolCenter 插件的关系

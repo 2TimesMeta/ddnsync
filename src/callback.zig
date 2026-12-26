@@ -129,7 +129,7 @@ const Api = struct {
         }
 
         const payload: ?[]const u8 = if (self.method == .POST) body else null;
-        const response = try http.request(
+        const response = try http.requestOnce(
             self.client,
             self.alloc,
             self.method,
