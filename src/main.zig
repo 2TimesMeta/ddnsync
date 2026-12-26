@@ -98,7 +98,7 @@ fn cmdProviders(io: Io, alloc: Allocator) !void {
 }
 
 fn cmdInterfaces(io: Io, alloc: Allocator) !void {
-    const addresses = try netif.listAddresses(alloc);
+    const addresses = try netif.listAddresses(io, alloc);
     const Response = struct {
         ok: bool = true,
         addresses: []const netif.AddressEntry,

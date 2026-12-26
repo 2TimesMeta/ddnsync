@@ -9,7 +9,7 @@ DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，�
 
 ## 功能
 
-- **IPv4 / IPv6**：支持网卡、HTTP(S) URL、命令输出三种方式获取地址。
+- **IPv4 / IPv6**：支持网卡、HTTP(S) URL、命令输出三种方式获取地址。网卡 IPv6 读取 `/proc/net/if_inet6` 的地址状态，跳过未就绪、已弃用与链路本地地址；网卡列表优先显示全局单播地址。
 - **多服务商**：支持上述 22 家服务商；多数支持自动探测所属域名，也可用可选字段 `zone` 指定主域名。不同服务商的认证方式、TTL 范围、IPv6 支持与记录限制由 `providers` 元数据描述，配置校验会强制执行这些限制。
 - **Cloudflare**：支持 API Token 或 Global API Key（邮箱 + Key）认证；自动探测 Zone，也可手动填写 `zone_id`。
 - **特殊接入**：自定义 Callback 可按 IP 变化调用任意 HTTP 接口；Namecheap 与 Dynadot 使用官方动态 DNS 密码接口；Eranet／时代互联／Tnet.hk 使用域名级 API Key。

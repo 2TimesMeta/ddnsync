@@ -7,6 +7,7 @@
 - HTTP 客户端保留响应头并新增读取接口，用于 NS1 `Link` 分页；通用辅助模块新增参数编码、HMAC-SHA1 与 Base64。
 - Namecheap 使用原生动态 DNS 接口，仅支持 IPv4 A 且不支持 TTL；Eranet、时代互联与 Tnet.hk 使用域名级 VCP 签名 API；阿里云 ESA 在合并的 `A/AAAA` 记录中保留另一地址族；Gcore 拒绝覆盖带高级配置的 RRset；Callback 支持自定义 GET/POST、占位符与请求头。
 - 补充 16 家新服务商的签名单测与独立 mock 端到端验证，对 22 家服务商执行本地 mock 回归，并在 TX-AX6000 上完成目标机 mock 验证。
+- 修复通过网卡获取 IPv6 失败的问题：`getifaddrs` 返回的 `ifa_flags` 是接口标志，不能当作 IFA 地址状态过滤；IPv6 枚举改用 `/proc/net/if_inet6` 的地址状态并保留回退，网卡列表优先显示全局单播地址。
 
 ## 0.2.0
 

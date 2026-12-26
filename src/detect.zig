@@ -75,6 +75,7 @@ pub fn detect(
 ) ![]u8 {
     if (std.mem.eql(u8, cfg.get, "interface")) {
         return netif.detect(
+            io,
             alloc,
             cfg.interface,
             if (family == .ipv4) .ipv4 else .ipv6,
