@@ -13,6 +13,8 @@
 - DNS 条目新增 `enabled` 开关，停用条目保留配置但跳过检测、同步与通知；旧配置缺少该字段时默认为启用。
 - 日志新增 `log_level`、`log_max_kb`、`log_keep`，支持级别过滤与自动轮转，默认保留最近 2 份备份；KoolCenter 插件清空日志时一并清理轮转文件。
 - Webhook 新增 `method`、`failure_threshold`、`retry_count`、`retry_delay_secs`、`notify_on_success`、`notify_on_failure`，支持显式 GET/POST、可配置失败阈值、事件开关与发送重试；测试请求保持单次发送。
+- 控制面收到 `update` 命令时，在日志中记录立即更新请求与本轮完成信息，便于从日志确认手动触发结果。
+- Webhook URL 中的占位符值进行百分号编码，修复中文结果或特殊字符导致请求地址非法、HTTP 400 的问题。
 
 ## 0.2.0
 

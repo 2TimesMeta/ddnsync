@@ -73,7 +73,7 @@ ddnsync ctl status|update|reload [--runtime-dir PATH]
 | `webhook test --file PATH` | 读取与 Webhook 配置相同结构的 JSON（可附加 `timeout_secs`）并发送一次测试请求；不修改配置或运行状态，返回 `delivered`、HTTP 状态、方法与耗时。 |
 | `run` | 前台运行守护进程；启动时立即执行一轮检测。 |
 | `ctl status` | 返回 `{ok, running, state}`；守护进程未运行时读取上次的状态文件。 |
-| `ctl update` | 请求守护进程立即执行一轮检测与同步。 |
+| `ctl update` | 请求守护进程立即执行一轮检测与同步；请求和本轮完成会写入 INFO 日志。 |
 | `ctl reload` | 请求守护进程重新读取配置（保存配置时由后端自动触发）。 |
 
 默认配置路径为 `/koolshare/configs/ddnsync/config.json`，默认运行时目录为 `/tmp/ddnsync`。KoolCenter 插件会显式传入 `--config`、`--runtime-dir` 和 `--log`，并使用 `/tmp/ddnsync_rt` 作为运行时目录，避免与插件安装临时目录混淆。
@@ -451,7 +451,7 @@ TTL 规则：
 - **发送方式**：`webhook.method` 为 `auto`（默认）、`get` 或 `post`。`auto` 在正文为空时发送 GET、非空时发送 POST；`post` 始终发送 POST，允许空正文；`get` 始终发送 GET，此时 `webhook.body` 必须为空，否则配置校验失败。
 - **重试**：`webhook.retry_count` 是发送失败后的额外重试次数（默认 0，范围 0–5），`webhook.retry_delay_secs` 是每次重试前的等待秒数（默认 2，范围 0–60）。连接失败、超时以及 HTTP `408`、`425`、`429`、`5xx` 会按策略重试，其他状态码立即结束。每次尝试都使用 `http_timeout_secs`；Webhook 不参与全局 GET 自动重试，测试请求也只发送一次。
 - POST 的正文是合法 JSON 且请求头未手动指定 `Content-Type` 时，自动设置 `application/json`；否则设置 `application/x-www-form-urlencoded`。
-- 可在 URL、正文中使用以下占位符：
+- 可在 URL、正文中使用以下占位符。URL 中的占位符值会进行百分号编码，正文按原文写入：
 
 | 占位符 | 说明 |
 | --- | --- |
@@ -467,6 +467,7 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 ## 运行时
 
 - 守护进程是单进程前台程序，启动时立即执行一轮，之后每秒检查控制标志和倒计时。
+- 收到控制面的 `update` 命令后会立即清零倒计时，并写入 `Immediate update requested`；本轮检测、同步与状态文件写入完成后写入 `Immediate update cycle finished`。这两条均为 INFO 级别，受 `log_level` 过滤。
 - 控制面位于 `<runtime-dir>/control.sock`。每个连接发送一行命令（`status` / `update` / `reload` / `ping`），响应为一行 JSON；权限 `0600`，运行时目录权限 `0700`。
 - 状态文件位于 `<runtime-dir>/state.json`，包含版本、PID、启动/更新时间、检测间隔和每个条目的启用状态、最近 IP、结果、错误信息和时间戳。
 - 停用的 DNS 条目仍保留在状态文件和页面列表中，但每轮循环会直接跳过检测与同步。
@@ -507,6 +508,8 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 - 新增的可靠性设置通过单元测试与本地 mock 验证：配置默认值与边界、旧配置兼容、日志级别过滤与轮转保留份数、GET 5xx 自动重试、POST 5xx 不重试、401 不重试、超时后复用客户端、Webhook 独立重试与单次测试超时；页面 Playwright 覆盖条目停用/恢复、HTTP/日志配置、Webhook 方法/阈值/重试/事件开关与测试表单。
 - 新增可靠性功能也在 TX-AX6000 上使用独立临时配置与临时运行目录验证：停用条目不触发 Callback、日志轮转生成 `.1` 备份、`log_level=error` 过滤信息日志、正式 Webhook 首次 HTTP 500 后按配置重试成功；Webhook 测试经真实 `_api` 覆盖 GET、显式 POST、401、连接被拒绝、2 秒超时与参数校验。临时文件已清理，现有生产配置未被修改。
 - Webhook 测试命令与插件 `webhook_test` 接口已在 TX-AX6000 上验证 HTTP 2xx、非 2xx、连接被拒绝、空 URL 与超时路径，测试过程不修改运行配置（超时时间由请求参数或配置决定）。
+- 立即更新日志已在 TX-AX6000 上通过真实插件 `_api` 验证：内核空闲时请求后约 1–2 秒完成，日志分别出现 `Immediate update requested` 与 `Immediate update cycle finished`，插件侧同步写入可见操作记录；现有配置校验和保持不变。
+- Webhook URL 占位符值现在进行百分号编码。单元测试覆盖中文结果与 IPv6 地址；目标机使用独立临时配置验证失败阈值达到后发送 GET，中文结果在 URL 中正确编码并收到 HTTP 200。现有 Webhook 配置经插件 `webhook_test` API 发送测试通知，返回 HTTP 200（POST）。
 - 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
 
 ## 与 KoolCenter 插件的关系

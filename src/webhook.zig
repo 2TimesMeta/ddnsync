@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const http = @import("http.zig");
+const common = @import("provider_common.zig");
 const Logger = @import("logger.zig").Logger;
 
 pub const Status = enum {
@@ -79,7 +80,7 @@ fn lookupPlaceholder(key: []const u8, vars: Vars) ?[]const u8 {
     return null;
 }
 
-fn replacePlaceholders(alloc: Allocator, template: []const u8, vars: Vars) ![]u8 {
+fn replacePlaceholders(alloc: Allocator, template: []const u8, vars: Vars, encode_values: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
@@ -89,7 +90,11 @@ fn replacePlaceholders(alloc: Allocator, template: []const u8, vars: Vars) ![]u8
             if (std.mem.indexOfPos(u8, template, i + 2, "}")) |end| {
                 const key = template[i + 2 .. end];
                 if (lookupPlaceholder(key, vars)) |value| {
-                    try out.appendSlice(alloc, value);
+                    if (encode_values) {
+                        try out.appendSlice(alloc, try common.percentEncode(alloc, value, false));
+                    } else {
+                        try out.appendSlice(alloc, value);
+                    }
                     i = end + 1;
                     continue;
                 }
@@ -153,8 +158,8 @@ fn prepareRequest(
         .timestamp = timestamp,
     };
 
-    const url = try replacePlaceholders(alloc, webhook.url, vars);
-    const body = try replacePlaceholders(alloc, webhook.body, vars);
+    const url = try replacePlaceholders(alloc, webhook.url, vars, true);
+    const body = try replacePlaceholders(alloc, webhook.body, vars, false);
 
     var headers: std.ArrayList(std.http.Header) = .empty;
     errdefer headers.deinit(alloc);
@@ -359,11 +364,31 @@ test "webhook placeholder replacement" {
         .timestamp = "123",
     };
 
-    const out = try replacePlaceholders(alloc, "#{ipv4Addr}|#{ipv4Result}|#{ipv4Domains}|#{ipv6Addr}|#{timestamp}", vars);
+    const out = try replacePlaceholders(alloc, "#{ipv4Addr}|#{ipv4Result}|#{ipv4Domains}|#{ipv6Addr}|#{timestamp}", vars, false);
     try std.testing.expectEqualStrings("1.2.3.4|成功|a.example.com,b.example.com||123", out);
 
     const domains = try joinDomains(alloc, &.{ "a.example.com", "b.example.com" });
     try std.testing.expectEqualStrings("a.example.com,b.example.com", domains);
+}
+
+test "webhook URL placeholder values are percent-encoded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const webhook = config.Webhook{
+        .url = "https://example.com/hook?result=#{ipv4Result}&domains=#{ipv4Domains}&ip=#{ipv4Addr}",
+        .body = "result=#{ipv4Result}",
+        .headers = .null,
+    };
+    var request = try prepareRequest(alloc, &webhook, test_entry_data, "1700000000");
+    defer request.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "https://example.com/hook?result=%E6%88%90%E5%8A%9F&domains=test.example.com&ip=203.0.113.10",
+        request.url,
+    );
+    try std.testing.expectEqualStrings("result=成功", request.body);
 }
 
 test "webhook test request resolves sample values and JSON content type" {
@@ -380,7 +405,7 @@ test "webhook test request resolves sample values and JSON content type" {
     defer request.deinit(alloc);
 
     try std.testing.expectEqualStrings(
-        "https://example.com/hook/203.0.113.10/2001:db8::10",
+        "https://example.com/hook/203.0.113.10/2001%3Adb8%3A%3A10",
         request.url,
     );
     try std.testing.expectEqualStrings(

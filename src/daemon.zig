@@ -102,7 +102,11 @@ pub fn run(
             }
         }
 
-        if (shared.update_requested.swap(false, .seq_cst)) countdown = 0;
+        const manual_update = shared.update_requested.swap(false, .seq_cst);
+        if (manual_update) {
+            countdown = 0;
+            logger.info("Immediate update requested", .{});
+        }
 
         if (countdown == 0) {
             runCycle(io, gpa, arena.allocator(), &client, &current_cfg, rt, &logger) catch |err| {
@@ -111,6 +115,9 @@ pub fn run(
             writeState(io, gpa, state_path, started_at, current_cfg, rt) catch |err| {
                 logger.warn("Failed to write state: {s}", .{@errorName(err)});
             };
+            if (manual_update) {
+                logger.info("Immediate update cycle finished", .{});
+            }
             countdown = current_cfg.interval_secs;
         }
 
