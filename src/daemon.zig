@@ -7,7 +7,7 @@ const ctl = @import("ctl.zig");
 const util = @import("util.zig");
 const Logger = @import("logger.zig").Logger;
 const detect = @import("detect.zig");
-const cloudflare = @import("cloudflare.zig");
+const providers = @import("providers.zig");
 const webhook = @import("webhook.zig");
 const version = @import("version.zig").version;
 
@@ -237,15 +237,15 @@ fn processFamily(
         return .{ .ip = detected, .status = .nothing };
     }
 
-    if (!std.mem.eql(u8, entry.provider, "cloudflare")) return error.UnsupportedProvider;
-
-    const outcome = cloudflare.updateFamily(
+    const outcome = providers.updateFamily(
         entry,
         client,
         cycle_alloc,
         family_cfg.*,
         record_type,
         detected,
+        io,
+        now,
         logger,
     ) catch |err| {
         fam_rt.result = .failed;

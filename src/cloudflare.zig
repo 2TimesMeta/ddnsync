@@ -2,19 +2,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
+const common = @import("provider_common.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
 
-pub const Kind = enum { success, unchanged, failed };
-
-pub const Outcome = struct {
-    kind: Kind = .unchanged,
-    changed: usize = 0,
-    unchanged: usize = 0,
-    failed: usize = 0,
-    message: []const u8 = "",
-};
+const Outcome = common.Outcome;
 
 const ApiError = struct {
     code: i64 = 0,
@@ -101,7 +94,11 @@ const Api = struct {
         return .{
             .alloc = alloc,
             .client = client,
-            .base = std.mem.trimEnd(u8, provider_meta.apiBase(creds), "/"),
+            .base = std.mem.trimEnd(
+                u8,
+                provider_meta.apiBaseOr(creds, "https://api.cloudflare.com/client/v4"),
+                "/",
+            ),
             .zone_id = provider_meta.credentialString(creds, "zone_id"),
             .headers = headers,
             .header_count = count,
@@ -257,15 +254,19 @@ pub fn updateFamily(
     family: config.IpConfig,
     record_type: []const u8,
     ip: []const u8,
+    io: std.Io,
+    now: i64,
     logger: ?*Logger,
 ) !Outcome {
+    _ = io;
+    _ = now;
     if (family.domains.len == 0) return .{ .kind = .unchanged };
 
     var api = try Api.init(entry, client, alloc, logger);
     var outcome = Outcome{};
 
     for (family.domains) |raw_domain| {
-        const domain = try lowerAscii(alloc, raw_domain);
+        const domain = try common.lowerAscii(alloc, raw_domain);
         const changed = updateRecord(&api, alloc, record_type, domain, ip, entry.ttl, logger) catch |err| {
             outcome.failed += 1;
             outcome.message = @errorName(err);
@@ -283,20 +284,8 @@ pub fn updateFamily(
         }
     }
 
-    if (outcome.failed > 0) {
-        outcome.kind = .failed;
-    } else if (outcome.changed > 0) {
-        outcome.kind = .success;
-    } else {
-        outcome.kind = .unchanged;
-    }
+    common.finalize(&outcome);
     return outcome;
-}
-
-fn lowerAscii(alloc: Allocator, text: []const u8) ![]u8 {
-    const out = try alloc.dupe(u8, text);
-    for (out) |*ch| ch.* = std.ascii.toLower(ch.*);
-    return out;
 }
 
 test "lowercase domain helper" {
@@ -304,7 +293,7 @@ test "lowercase domain helper" {
     defer arena.deinit();
     try std.testing.expectEqualStrings(
         "example.com",
-        try lowerAscii(arena.allocator(), "Example.COM"),
+        try common.lowerAscii(arena.allocator(), "Example.COM"),
     );
     _ = updateFamily;
 }

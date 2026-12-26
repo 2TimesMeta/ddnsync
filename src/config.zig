@@ -57,7 +57,7 @@ pub fn validate(cfg: *const Config) !void {
     if (cfg.cache_times < 1 or cfg.cache_times > 10000) return error.InvalidCacheTimes;
 
     for (cfg.dns, 0..) |entry, index| {
-        _ = provider_meta.find(entry.provider) orelse return error.UnsupportedProvider;
+        const meta = provider_meta.find(entry.provider) orelse return error.UnsupportedProvider;
         if (entry.id.len == 0) return error.MissingEntryId;
         for (cfg.dns[0..index]) |prev| {
             if (std.mem.eql(u8, prev.id, entry.id)) return error.DuplicateEntryId;
@@ -68,7 +68,7 @@ pub fn validate(cfg: *const Config) !void {
             else => return error.InvalidCredentials,
         }
 
-        if (entry.ttl != 0 and (entry.ttl < 60 or entry.ttl > 86400)) {
+        if (entry.ttl != 0 and (entry.ttl < meta.ttl_min or entry.ttl > meta.ttl_max)) {
             return error.InvalidTtl;
         }
         try validateIpConfig(entry.ipv4);

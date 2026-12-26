@@ -245,7 +245,12 @@ fn describeError(err: anyerror) []const u8 {
         error.DuplicateEntryId => "配置项 ID 重复",
         error.InvalidCredentials => "凭据格式不正确",
         error.CloudflareCredentialsRequired => "请填写 Cloudflare API Token，或邮箱 + Global API Key",
-        error.InvalidTtl => "TTL 需为 0（自动）或 60-86400 秒",
+        error.AliyunCredentialsRequired => "请填写阿里云 AccessKey ID 和 AccessKey Secret",
+        error.TencentCloudCredentialsRequired => "请填写腾讯云 SecretId 和 SecretKey",
+        error.DNSPodCredentialsRequired => "请填写 DNSPod Token ID 和 Token",
+        error.HuaweiCloudCredentialsRequired => "请填写华为云 Access Key ID 和 Secret Access Key",
+        error.BaiduCloudCredentialsRequired => "请填写百度智能云 Access Key ID 和 Secret Access Key",
+        error.InvalidTtl => "TTL 超出所选服务商允许范围（0 表示服务商默认）",
         error.MissingInterface => "请选择网卡",
         error.MissingUrl => "请填写取 IP 的 URL",
         error.InvalidIpUrl => "取 IP 的 URL 格式不正确",
@@ -282,6 +287,13 @@ test {
     _ = @import("ctl.zig");
     _ = @import("daemon.zig");
     _ = @import("cloudflare.zig");
+    _ = @import("provider_common.zig");
+    _ = @import("providers.zig");
+    _ = @import("tencentcloud.zig");
+    _ = @import("dnspod.zig");
+    _ = @import("aliyun.zig");
+    _ = @import("huaweicloud.zig");
+    _ = @import("baiducloud.zig");
     _ = @import("webhook.zig");
     _ = @import("detect.zig");
     _ = @import("logger.zig");
