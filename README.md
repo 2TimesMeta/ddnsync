@@ -14,7 +14,7 @@ DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，�
 - **Cloudflare**：支持 API Token 或 Global API Key（邮箱 + Key）认证；自动探测 Zone，也可手动填写 `zone_id`。
 - **特殊接入**：自定义 Callback 可按 IP 变化调用任意 HTTP 接口；Namecheap 与 Dynadot 使用官方动态 DNS 密码接口；Eranet／时代互联／Tnet.hk 使用域名级 API Key。
 - **调度**：按 `interval_secs` 检测 IP；IP 变化时立即更新，IP 未变化时每 `cache_times` 次检测向服务商核对一次。
-- **Webhook**：支持占位符、GET / POST、自定义请求头，失败连续达到第 3 次时触发通知。
+- **Webhook**：支持占位符、GET / POST、自定义请求头，失败连续达到第 3 次时触发通知；`webhook test` 可用指定配置发送一次测试请求。
 - **热重载**：保存配置时通过控制面通知守护进程重新加载，无需重启进程。
 - **控制面**：Unix domain socket，控制命令与状态均为 JSON；不监听任何 TCP / UDP 端口。
 - **安全写入**：配置文件 `0600`、运行时目录 `0700`、控制 socket `0600`；`config get` 会把凭据中的密钥字段替换为 `********`，`config set` 遇到该掩码时保留旧值。
@@ -54,6 +54,7 @@ ddnsync -v | version | --version
 ddnsync providers
 ddnsync interfaces
 ddnsync config init|validate|get|set [--config PATH] [--file PATH]
+ddnsync webhook test --file PATH
 ddnsync run --config PATH [--runtime-dir PATH] [--log PATH]
 ddnsync ctl status|update|reload [--runtime-dir PATH]
 ```
@@ -66,6 +67,7 @@ ddnsync ctl status|update|reload [--runtime-dir PATH]
 | `config set --file PATH` | 校验并保存配置；自动补充新 DNS 条目的 `id`，合并掩码密钥，并在守护进程运行时通知热重载。 |
 | `providers` | 返回服务商元数据（`credential_fields`、`supports_ttl`、`ttl_min`、`ttl_max`、`ttl_help` 等）和 IP 获取方式，供界面动态渲染表单。 |
 | `interfaces` | 返回当前可用网卡地址（IPv4 / IPv6）。 |
+| `webhook test --file PATH` | 读取 `{url, body, headers}` 并发送一次测试请求；不修改配置或运行状态，返回 `delivered`、HTTP 状态、方法与耗时。 |
 | `run` | 前台运行守护进程；启动时立即执行一轮检测。 |
 | `ctl status` | 返回 `{ok, running, state}`；守护进程未运行时读取上次的状态文件。 |
 | `ctl update` | 请求守护进程立即执行一轮检测与同步。 |
@@ -413,6 +415,8 @@ TTL 规则：
 
 Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中已经包含 `Content-Type`，后端不会覆盖。
 
+`ddnsync webhook test --file PATH` 使用相同的 URL、正文、请求头和 `Content-Type` 规则发送一次测试请求。测试占位符使用固定示例值：IPv4 `203.0.113.10`、IPv6 `2001:db8::10`、域名 `test.example.com`、结果 `成功`，`#{timestamp}` 使用当前时间。测试结果以 JSON 返回，包含 `delivered`（HTTP 2xx 时为 `true`）、`status`、`method` 与 `duration_ms`；网络错误或非法输入时 `ok=false`。该命令不读写守护进程状态，也不会保存配置。
+
 ## 运行时
 
 - 守护进程是单进程前台程序，启动时立即执行一轮，之后每秒检查控制标志和倒计时。
@@ -450,7 +454,8 @@ Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中�
 - 单元测试覆盖各服务商签名与请求构造向量（包括 ACS3-HMAC-SHA256、腾讯云 TC3-HMAC-SHA256、BCE v1 和 VCP HMAC-SHA1），以及域名后缀匹配、签名排序、查询编码、记录合并等辅助逻辑。
 - 使用独立实现的签名校验 mock 服务，对 P2 的 16 家服务商完成端到端验证：A/AAAA 查询、更新已有记录、创建新记录、TTL 处理、请求头与响应头处理，以及 Callback 的 GET/POST、占位符和请求头处理。
 - Cloudflare 与 P1 新增的五家服务商也通过本地 mock 完成更新、创建、TTL 和地址未变化跳过验证；核心 HTTP 响应头改动后，对五家 P1 服务商执行了更新与地址未变化跳过回归，并对 Cloudflare 执行了更新与 Webhook 回归。
-- `0.3.0` 的 aarch64 构建已安装到 TX-AX6000（MTK 平台），并通过本地 mock 对 22 家服务商完成目标机端到端验证：22 个 IPv4 条目与 20 个启用的 IPv6 条目全部成功，Callback 收到对应请求；测试后已恢复插件禁用与默认空配置。armv7 构建已完成但不具备 armv7 设备，未做实机运行验证。
+- `0.3.0` 的 aarch64 构建已安装到 TX-AX6000（MTK 平台），并通过本地 mock 对 22 家服务商完成目标机端到端验证：22 个 IPv4 条目与 20 个启用的 IPv6 条目全部成功，Callback 收到对应请求；验证使用独立 mock 环境，不覆盖目标机现有生产配置。armv7 构建已完成但不具备 armv7 设备，未做实机运行验证。
+- Webhook 测试命令及插件包装已在本地和 TX-AX6000 上验证 HTTP 2xx、非 2xx、连接被拒绝、空 URL 与 20 秒超时路径，测试过程不修改运行配置。
 - 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
 
 ## 与 KoolCenter 插件的关系

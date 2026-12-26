@@ -25,6 +25,21 @@ pub const EntryData = struct {
     ipv6_status: Status = .nothing,
 };
 
+pub const TestResult = struct {
+    status: u16,
+    method: []const u8,
+    duration_ms: u64,
+};
+
+const test_entry_data = EntryData{
+    .ipv4_addr = "203.0.113.10",
+    .ipv4_domains = &.{"test.example.com"},
+    .ipv4_status = .success,
+    .ipv6_addr = "2001:db8::10",
+    .ipv6_domains = &.{"test.example.com"},
+    .ipv6_status = .success,
+};
+
 const Vars = struct {
     ipv4_addr: []const u8,
     ipv4_result: []const u8,
@@ -103,32 +118,23 @@ fn isValidJson(alloc: Allocator, text: []const u8) bool {
     }
 }
 
-pub fn maybeSend(
-    io: Io,
-    client: *std.http.Client,
+const PreparedRequest = struct {
+    method: std.http.Method,
+    url: []const u8,
+    body: []const u8,
+    headers: std.ArrayList(std.http.Header),
+
+    fn deinit(self: *PreparedRequest, alloc: Allocator) void {
+        self.headers.deinit(alloc);
+    }
+};
+
+fn prepareRequest(
     alloc: Allocator,
     webhook: *const config.Webhook,
     data: EntryData,
-    runtime: *Runtime,
-    logger: ?*Logger,
-) !void {
-    if (webhook.url.len == 0) return;
-    if (data.ipv4_status == .nothing and data.ipv6_status == .nothing) return;
-
-    const any_failed = data.ipv4_status == .failed or data.ipv6_status == .failed;
-    if (any_failed) {
-        runtime.fail_count += 1;
-        if (runtime.fail_count != 3) {
-            if (logger) |log| {
-                log.info("Webhook delayed until failure count reaches 3 (current {d})", .{runtime.fail_count});
-            }
-            return;
-        }
-    } else {
-        runtime.fail_count = 0;
-    }
-
-    const timestamp = try std.fmt.allocPrint(alloc, "{d}", .{Io.Timestamp.now(io, .real).toSeconds()});
+    timestamp: []const u8,
+) !PreparedRequest {
     const ipv4_domains = try joinDomains(alloc, data.ipv4_domains);
     const ipv6_domains = try joinDomains(alloc, data.ipv6_domains);
     const vars = Vars{
@@ -145,7 +151,7 @@ pub fn maybeSend(
     const body = try replacePlaceholders(alloc, webhook.body, vars);
 
     var headers: std.ArrayList(std.http.Header) = .empty;
-    defer headers.deinit(alloc);
+    errdefer headers.deinit(alloc);
 
     var configured_headers: ?std.json.ObjectMap = null;
     switch (webhook.headers) {
@@ -178,14 +184,50 @@ pub fn maybeSend(
         }
     }
 
-    const method: std.http.Method = if (is_post) .POST else .GET;
+    return .{
+        .method = if (is_post) .POST else .GET,
+        .url = url,
+        .body = body,
+        .headers = headers,
+    };
+}
+
+pub fn maybeSend(
+    io: Io,
+    client: *std.http.Client,
+    alloc: Allocator,
+    webhook: *const config.Webhook,
+    data: EntryData,
+    runtime: *Runtime,
+    logger: ?*Logger,
+) !void {
+    if (webhook.url.len == 0) return;
+    if (data.ipv4_status == .nothing and data.ipv6_status == .nothing) return;
+
+    const any_failed = data.ipv4_status == .failed or data.ipv6_status == .failed;
+    if (any_failed) {
+        runtime.fail_count += 1;
+        if (runtime.fail_count != 3) {
+            if (logger) |log| {
+                log.info("Webhook delayed until failure count reaches 3 (current {d})", .{runtime.fail_count});
+            }
+            return;
+        }
+    } else {
+        runtime.fail_count = 0;
+    }
+
+    const timestamp = try std.fmt.allocPrint(alloc, "{d}", .{Io.Timestamp.now(io, .real).toSeconds()});
+    var request = try prepareRequest(alloc, webhook, data, timestamp);
+    defer request.deinit(alloc);
+
     var response = http.request(
         client,
         alloc,
-        method,
-        url,
-        headers.items,
-        if (is_post) body else null,
+        request.method,
+        request.url,
+        request.headers.items,
+        if (request.body.len > 0) request.body else null,
     ) catch |err| {
         if (logger) |log| log.err("Webhook request failed: {s}", .{@errorName(err)});
         return;
@@ -197,6 +239,36 @@ pub fn maybeSend(
         if (logger) |log| log.warn("Webhook returned HTTP {d}", .{response.status});
     }
     _ = &response;
+}
+
+/// Send a single webhook request with deterministic sample values. This does not
+/// touch daemon runtime state, and HTTP error status codes are returned instead
+/// of being logged and hidden.
+pub fn sendTest(
+    io: Io,
+    client: *std.http.Client,
+    alloc: Allocator,
+    webhook: *const config.Webhook,
+) !TestResult {
+    const timestamp = try std.fmt.allocPrint(alloc, "{d}", .{Io.Timestamp.now(io, .real).toSeconds()});
+    var request = try prepareRequest(alloc, webhook, test_entry_data, timestamp);
+    defer request.deinit(alloc);
+
+    const started = Io.Timestamp.now(io, .real).toMilliseconds();
+    const response = try http.request(
+        client,
+        alloc,
+        request.method,
+        request.url,
+        request.headers.items,
+        if (request.body.len > 0) request.body else null,
+    );
+    const elapsed = Io.Timestamp.now(io, .real).toMilliseconds() - started;
+    return .{
+        .status = response.status,
+        .method = if (request.method == .POST) "POST" else "GET",
+        .duration_ms = if (elapsed > 0) @intCast(elapsed) else 0,
+    };
 }
 
 test "webhook placeholder replacement" {
@@ -219,6 +291,65 @@ test "webhook placeholder replacement" {
 
     const domains = try joinDomains(alloc, &.{ "a.example.com", "b.example.com" });
     try std.testing.expectEqualStrings("a.example.com,b.example.com", domains);
+}
+
+test "webhook test request resolves sample values and JSON content type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const webhook = config.Webhook{
+        .url = "https://example.com/hook/#{ipv4Addr}/#{ipv6Addr}",
+        .body = "{\"v4\":\"#{ipv4Addr}\",\"v6\":\"#{ipv6Addr}\",\"result\":\"#{ipv4Result}\",\"domains\":\"#{ipv4Domains}\",\"ts\":\"#{timestamp}\"}",
+        .headers = .null,
+    };
+    var request = try prepareRequest(alloc, &webhook, test_entry_data, "1700000000");
+    defer request.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "https://example.com/hook/203.0.113.10/2001:db8::10",
+        request.url,
+    );
+    try std.testing.expectEqualStrings(
+        "{\"v4\":\"203.0.113.10\",\"v6\":\"2001:db8::10\",\"result\":\"成功\",\"domains\":\"test.example.com\",\"ts\":\"1700000000\"}",
+        request.body,
+    );
+    try std.testing.expectEqual(std.http.Method.POST, request.method);
+
+    var content_type: ?[]const u8 = null;
+    for (request.headers.items) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
+            try std.testing.expect(content_type == null);
+            content_type = header.value;
+        }
+    }
+    try std.testing.expectEqualStrings("application/json", content_type.?);
+}
+
+test "webhook test request without body uses GET and keeps configured headers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const webhook = try config.parseWebhook(
+        alloc,
+        "{\"url\":\"https://example.com/hook\",\"body\":\"\",\"headers\":{\"X-Test\":\"1\",\"Content-Type\":\"text/plain\"}}",
+    );
+    var request = try prepareRequest(alloc, &webhook, test_entry_data, "1700000000");
+    defer request.deinit(alloc);
+
+    try std.testing.expectEqual(std.http.Method.GET, request.method);
+    try std.testing.expectEqualStrings("", request.body);
+    try std.testing.expectEqual(@as(usize, 2), request.headers.items.len);
+
+    var x_test: ?[]const u8 = null;
+    var content_type: ?[]const u8 = null;
+    for (request.headers.items) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "x-test")) x_test = header.value;
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) content_type = header.value;
+    }
+    try std.testing.expectEqualStrings("1", x_test.?);
+    try std.testing.expectEqualStrings("text/plain", content_type.?);
 }
 
 test "webhook trigger guard" {

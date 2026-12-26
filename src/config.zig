@@ -51,6 +51,15 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
     return cfg;
 }
 
+pub fn parseWebhook(alloc: Allocator, raw: []const u8) !Webhook {
+    const webhook = try std.json.parseFromSliceLeaky(Webhook, alloc, raw, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    try validateWebhook(&webhook);
+    return webhook;
+}
+
 pub fn validate(cfg: *const Config) !void {
     if (cfg.version != 1) return error.UnsupportedConfigVersion;
     if (cfg.interval_secs < 1 or cfg.interval_secs > 36000) return error.InvalidInterval;
@@ -126,7 +135,7 @@ fn validateDomain(domain: []const u8) !void {
     if (!saw_dot or label_len == 0) return error.InvalidDomain;
 }
 
-fn validateWebhook(webhook: *const Webhook) !void {
+pub fn validateWebhook(webhook: *const Webhook) !void {
     if (webhook.url.len > 0 and !isHttpUrl(webhook.url)) return error.InvalidWebhookUrl;
 
     switch (webhook.headers) {
@@ -412,4 +421,30 @@ test "cloudflare config validates and masks" {
         1,
     );
     try std.testing.expect(std.mem.indexOf(u8, merged, "secret-token") != null);
+}
+
+test "webhook test payload parses and validates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const webhook = try parseWebhook(
+        alloc,
+        "{\"url\":\"https://example.com/hook\",\"body\":\"#{ipv4Addr}\",\"headers\":{\"X-Test\":\"1\"}}",
+    );
+    try std.testing.expectEqualStrings("https://example.com/hook", webhook.url);
+    try std.testing.expectEqualStrings("#{ipv4Addr}", webhook.body);
+    switch (webhook.headers) {
+        .object => |headers| try std.testing.expect(headers.get("X-Test") != null),
+        else => return error.TestExpectedObject,
+    }
+
+    try std.testing.expectError(
+        error.InvalidWebhookUrl,
+        parseWebhook(alloc, "{\"url\":\"ftp://example.com\",\"headers\":{}}"),
+    );
+    try std.testing.expectError(
+        error.InvalidWebhookHeaders,
+        parseWebhook(alloc, "{\"url\":\"https://example.com\",\"headers\":{\"X-Test\":1}}"),
+    );
 }

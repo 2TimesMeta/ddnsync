@@ -8,6 +8,7 @@ const provider_meta = @import("provider_meta.zig");
 const netif = @import("netif.zig");
 const ctl = @import("ctl.zig");
 const daemon = @import("daemon.zig");
+const webhook = @import("webhook.zig");
 
 pub const default_config_path = "/koolshare/configs/ddnsync/config.json";
 pub const default_runtime_dir = "/tmp/ddnsync";
@@ -57,6 +58,8 @@ fn dispatch(init: std.process.Init, alloc: Allocator, args: []const [:0]const u8
         try cmdConfig(io, alloc, args);
     } else if (std.mem.eql(u8, cmd, "interfaces")) {
         try cmdInterfaces(io, alloc);
+    } else if (std.mem.eql(u8, cmd, "webhook")) {
+        try cmdWebhook(io, alloc, args);
     } else if (std.mem.eql(u8, cmd, "run")) {
         const config_path = getOpt(args, &.{ "--config", "-c" }) orelse default_config_path;
         const runtime_dir = getOpt(args, &.{"--runtime-dir"}) orelse default_runtime_dir;
@@ -75,6 +78,7 @@ fn printUsage(io: Io) !void {
         \\  run --config PATH [--runtime-dir PATH] [--log PATH]
         \\  ctl status|update|reload [--runtime-dir PATH]
         \\  config init|validate|get|set [--config PATH] [--file PATH]
+        \\  webhook test --file PATH
         \\  providers
         \\  interfaces
         \\  version | -v
@@ -104,6 +108,33 @@ fn cmdInterfaces(io: Io, alloc: Allocator) !void {
         addresses: []const netif.AddressEntry,
     };
     try util.writeStdoutJson(io, alloc, Response{ .addresses = addresses });
+}
+
+fn cmdWebhook(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
+    if (args.len < 3) return error.InvalidArguments;
+    if (!std.mem.eql(u8, args[2], "test")) return error.UnknownCommand;
+    const file_path = getOpt(args, &.{"--file"}) orelse return error.MissingFileOption;
+    const raw = try util.readFile(io, alloc, file_path, max_config_size);
+    const hook = try config.parseWebhook(alloc, raw);
+    if (hook.url.len == 0) return error.MissingWebhookUrl;
+
+    var client: std.http.Client = .{ .allocator = alloc, .io = io };
+    defer client.deinit();
+    const result = try webhook.sendTest(io, &client, alloc, &hook);
+
+    const Response = struct {
+        ok: bool = true,
+        delivered: bool,
+        status: u16,
+        method: []const u8,
+        duration_ms: u64,
+    };
+    try util.writeStdoutJson(io, alloc, Response{
+        .delivered = result.status >= 200 and result.status < 300,
+        .status = result.status,
+        .method = result.method,
+        .duration_ms = result.duration_ms,
+    });
 }
 
 fn cmdCtl(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
@@ -376,6 +407,14 @@ fn describeError(err: anyerror) []const u8 {
         error.MissingFileOption => "缺少 --file 参数",
         error.InvalidArguments => "参数错误",
         error.UnknownCommand => "未知命令",
+        error.MissingWebhookUrl => "请填写 Webhook URL",
+        error.UnknownHostName, error.NameServerFailure, error.NoAddressReturned => "无法解析 Webhook 域名",
+        error.ConnectionRefused => "Webhook 服务器拒绝连接",
+        error.ConnectionResetByPeer => "Webhook 连接被服务器重置",
+        error.HostUnreachable, error.NetworkUnreachable, error.NetworkDown => "无法访问 Webhook 服务器",
+        error.Timeout => "Webhook 请求超时",
+        error.TlsInitializationFailed, error.CertificateBundleLoadFailure => "Webhook HTTPS 连接初始化失败",
+        error.InvalidHostName, error.UriMissingHost, error.UnsupportedUriScheme => "Webhook URL 无效",
         error.NotImplemented => "功能尚未实现",
         error.DaemonUnavailable => "后台进程未运行",
         error.IpNotFound => "未在返回内容中找到 IP 地址",
