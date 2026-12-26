@@ -2,16 +2,17 @@
 
 DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，使用 Zig 实现并静态链接。它只负责获取公网 IP、调用 DNS 服务商接口更新解析记录，以及发送 Webhook；不内置 Web 服务。管理界面由独立的 KoolCenter 插件提供，配置与运行时状态均为 JSON。
 
-- 当前版本：`0.2.0`（P1）
-- 当前已接入的服务商：Cloudflare、阿里云 DNS、腾讯云 DNSPod、DNSPod Token、华为云 DNS、百度智能云 BCD
+- 当前版本：`0.3.0`（P2）
+- 当前已接入的服务商（共 22 家）：Cloudflare、阿里云 DNS、腾讯云 DNSPod、DNSPod Token（传统 API）、华为云 DNS、百度智能云 BCD、deSEC、Porkbun、NameSilo、GoDaddy、IBM NS1 Connect、Dynadot、雨云、Eranet、Namecheap、DNSLA、Gcore DNS、腾讯云 EdgeOne、时代互联（Now.cn）、阿里云 ESA、Tnet.hk、自定义 Callback
 - 许可证：MIT
 - 插件仓库：[koolcenter_ddnsync](https://github.com/2TimesMeta/koolcenter_ddnsync)
 
 ## 功能
 
 - **IPv4 / IPv6**：支持网卡、HTTP(S) URL、命令输出三种方式获取地址。
-- **多服务商**：支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod、DNSPod Token、华为云 DNS、百度智能云 BCD；自动探测所属域名，也可用可选字段 `zone` 指定主域名。
+- **多服务商**：支持上述 22 家服务商；多数支持自动探测所属域名，也可用可选字段 `zone` 指定主域名。不同服务商的认证方式、TTL 范围、IPv6 支持与记录限制由 `providers` 元数据描述，配置校验会强制执行这些限制。
 - **Cloudflare**：支持 API Token 或 Global API Key（邮箱 + Key）认证；自动探测 Zone，也可手动填写 `zone_id`。
+- **特殊接入**：自定义 Callback 可按 IP 变化调用任意 HTTP 接口；Namecheap 与 Dynadot 使用官方动态 DNS 密码接口；Eranet／时代互联／Tnet.hk 使用域名级 API Key。
 - **调度**：按 `interval_secs` 检测 IP；IP 变化时立即更新，IP 未变化时每 `cache_times` 次检测向服务商核对一次。
 - **Webhook**：支持占位符、GET / POST、自定义请求头，失败连续达到第 3 次时触发通知。
 - **热重载**：保存配置时通过控制面通知守护进程重新加载，无需重启进程。
@@ -146,7 +147,7 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 | `domains` | 每个已启用协议族至少一个域名。域名最长 253 个字符，每个标签最长 63 个字符，只允许 ASCII 字母、数字、`-`、`_`、`.`，且不能以点开头或结尾，至少要有一个点。 |
 | `webhook.url` | 可留空；非空时必须是 `http://` 或 `https://` 地址。可以在 URL 和正文中使用占位符。 |
 | `webhook.headers` | 值为字符串的对象。保存前请确认请求头名称合法、没有重复。 |
-| 密钥字段 | `api_token`、`api_key`、`access_key_secret`、`security_token`、`secret_key`、`token`、`secret_access_key`。`config get` 把这些字段替换为 `********`；保存时这个掩码代表“保持原值”，空字符串代表清除。 |
+| 密钥字段 | 服务商元数据中标记为敏感（`secret=true`）的凭据字段，例如 `api_token`、`api_key`、`secret_api_key`、`access_key_secret`、`security_token`、`secret_key`、`token`、`secret_access_key`、`personal_access_token`、`ddns_password` 等。`config get` 把这些字段替换为 `********`；保存时这个掩码代表“保持原值”，空字符串代表清除。 |
 | `api_base`（高级） | 可选，覆盖服务商 API 基址。用于专用接入点或本地 mock 测试；生产环境应使用 HTTPS 且只指向可信地址。 |
 
 ### 服务商凭据
@@ -157,8 +158,9 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 
 - `zone`（可选）：主域名，例如 `example.com`。留空时自动探测；填写后可减少 API 调用，也能在账号同时管理父/子域名时明确目标。
 - `api_base`（高级）：覆盖服务商 API 基址，主要用于专用接入点或本地 mock 测试；生产环境应使用 HTTPS 且只指向可信地址。
-- 除 Cloudflare 的 `zone_id` 外，其余服务商按域名名称查找所属 Zone。
+- Cloudflare 可使用 `zone_id` 或域名；多数服务商按域名名称查找所属 Zone，Eranet、时代互联、Tnet.hk、Dynadot 与 Namecheap 必须显式填写 `zone`；Callback 没有 Zone 概念。
 - A 与 AAAA 记录分开处理；同一主机 + 类型存在多条默认线路记录时会逐条更新。
+- 服务商元数据包含 `supports_ttl` 与 `supports_ipv6`。Namecheap 仅支持 IPv4 A 记录且不支持 TTL，配置校验会拒绝 IPv6 和非零 TTL；页面会禁用对应控件。
 
 TTL 规则：
 
@@ -170,6 +172,22 @@ TTL 规则：
 | DNSPod Token | 创建用服务端默认；更新沿用记录当前 TTL | 1–604800 | 免费版最低 600 |
 | 华为云 DNS | 创建用服务端默认；更新沿用记录当前 TTL | 1–2147483647 | 套餐可能有额外限制 |
 | 百度智能云 BCD | 更新沿用记录当前 TTL；创建使用 600 | 60–3600 | BCD 限制 |
+| deSEC | 保留记录当前 TTL；新建默认 3600 | 1–86400 | 低于域名 `minimum_ttl` 时自动提高 |
+| Porkbun | 创建时使用账户默认；更新保留当前 TTL | 600–86400 | 官方未公开最大值，按 86400 校验 |
+| NameSilo | 使用推荐的 3600 秒 | 3600–2592000 | 默认 7207 秒会在两周后自动延长，建议显式设置 |
+| GoDaddy | 新建使用 600；更新沿用现有 TTL | 600–86400 | 支持经典 `sso-key` 或 PAT |
+| IBM NS1 Connect | 新建使用 3600；更新沿用现有 TTL | 1–86400 | 服务端可能调整过大的值 |
+| Dynadot | 使用 300 秒 | 300–28800 | 按 300/600/1800/3600/7200/14400/28800 向下取档 |
+| 雨云 | 新建使用 300；更新沿用现有 TTL | 60–28800 | 常用档位 60/300/600/900/1800/3600/7200/14400/28800 |
+| Eranet | 新建使用 600；更新沿用现有 TTL | 1–2147483647 | 实际下限按套餐（1/10/60/600 秒） |
+| Namecheap | 不支持 TTL，必须为 0 | — | 仅 IPv4 A 记录；原生动态 DNS 接口 |
+| DNSLA | 新建使用 600；更新沿用现有 TTL | 1–4294967295 | 实际最低受套餐 `minTTL` 限制 |
+| Gcore DNS | 新建使用 60；更新沿用现有 TTL | 1–4294967295 | 官方未公开范围，建议使用较小值 |
+| 腾讯云 EdgeOne | 新建使用 300；更新沿用现有 TTL | 60–86400 | EdgeOne 默认 300 |
+| 时代互联（Now.cn） | 新建使用 600；更新沿用现有 TTL | 1–2147483647 | 实际下限按套餐（1/10/60/600 秒） |
+| 阿里云 ESA | 新建使用 600；更新沿用现有 TTL | 1–86400 | 1 为自动；常规值为 30–86400 秒 |
+| Tnet.hk | 新建使用 600；更新沿用现有 TTL | 1–2147483647 | 官方未公开范围，建议使用常规值 |
+| 自定义 Callback | 未设置，`#{ttl}` 为空或 0 | 1–86400 | TTL 只作为回调变量，不由服务商解析 |
 
 以下小节按 `provider` 名称说明各服务商。
 
@@ -228,6 +246,156 @@ TTL 规则：
 - BCD 仅管理当前账号下通过百度智能云域名服务购买/托管的域名；如果你的域名只是添加到公网智能云解析 DNS（`dns.baidubce.com`），当前版本尚不支持，需等待后续接入。
 - 官方文档：[BCD 接口说明](https://cloud.baidu.com/doc/BCD/s/4jwvymhs7)、[BCE 生成认证字符串](https://cloud.baidu.com/doc/Reference/s/njwvz1yfu)。
 
+#### deSEC（`desec`）
+
+凭据：`token`；可选 `zone`。
+
+- 使用 deSEC API（`https://desec.io/api/v1`）与 API Token，按域名查询 `rrsets`，通过 PUT 创建或替换记录。
+- Token 可以只授予目标域名的读写权限；自动探测 Zone 需要按完整域名查询域名列表。
+- TTL 为 0 时保留记录现有 TTL，新建默认 3600 秒；低于域名 `minimum_ttl` 的值会自动提高。
+- 官方文档：[deSEC API](https://desec.readthedocs.io/en/latest/)。
+
+#### Porkbun（`porkbun`）
+
+凭据：`api_key`、`secret_api_key`；可选 `zone`。
+
+- 使用 Porkbun API v3（`https://api.porkbun.com/api/json/v3`），密钥需要 `read` 与 `dns` 权限，并在目标域名上开启 API Access。
+- 没有 API Access 的域名会返回明确错误；自动探测 Zone 会读取账号的域名列表。
+- TTL 允许 600–86400 秒；填写 0 时创建使用账户默认值，更新保留当前 TTL。
+- 官方文档：[Porkbun API v3](https://porkbun.com/api/json/v3/documentation)。
+
+#### NameSilo（`namesilo`）
+
+凭据：`api_key`；可选 `zone`。
+
+- 使用 `https://www.namesilo.com/apibatch` 批量端点查询域名与记录，并创建或更新记录。
+- API Key 来自 NameSilo API Manager；只支持主账号，若账号启用了 IP 白名单，需要把出口地址加入。
+- TTL 允许 3600–2592000 秒；填写 0 时使用推荐的 3600 秒，避免默认 7207 秒在两周后自动延长。
+- 官方文档：[NameSilo API Reference](https://www.namesilo.com/api-reference)。
+
+#### GoDaddy（`godaddy`）
+
+凭据：填写 `personal_access_token`（Bearer，优先使用），或同时填写 `api_key` 与 `api_secret`（经典 `sso-key`）；可选 `zone`。
+
+- 使用 GoDaddy Domains API v1 查询域名与默认线路记录并更新；经典 `sso-key` 已被官方标记为计划弃用，长期建议使用 PAT。
+- 只支持在 GoDaddy 处于 active 状态且使用 GoDaddy NS 的域名；自动探测时若域名不在账号中或 NS 不受 GoDaddy 管理会报错。
+- TTL 允许 600–86400 秒；填写 0 时新建使用 600 秒，更新沿用现有 TTL。
+- 官方文档：[GoDaddy Domains API](https://developer.godaddy.com/doc/endpoint/domains)。
+
+#### IBM NS1 Connect（`ns1`）
+
+凭据：`api_key`；可选 `zone`。
+
+- 使用 NS1 API v1（`https://api.nsone.net/v1`）与 `X-NSONE-Key` 请求头；会自动解析 `Link` 响应头并逐页读取 Zone 列表。
+- 查询记录后创建或更新目标 A/AAAA 记录；Zone 名称与 handle 均可用于匹配。
+- TTL 允许 1–86400 秒；填写 0 时新建使用 3600 秒，更新沿用现有 TTL。服务端可能调整过大的值。
+- 官方文档：[IBM NS1 Connect API](https://docs.ibm.com/ns1/reference/ns1-api)。
+
+#### Dynadot（`dynadot`）
+
+凭据：`ddns_password`、`zone`（均必填）。
+
+- 使用 Dynadot 原生动态 DNS 更新接口；密码按根域生成，需要先在 Dynadot DNS 中启用 Dynamic DNS。
+- 该接口没有读取能力，因此每次触发都会发出更新请求；遇到地址未变化时也不会跳过。
+- TTL 只支持 300/600/1800/3600/7200/14400/28800 秒，填写其他值会向下取最近档位；填写 0 等价于 300 秒。
+- 官方文档：[Dynadot API](https://www.dynadot.com/domain/api-documentation)。
+
+#### 雨云（`rainyun`）
+
+凭据：`api_key`；可选 `zone`。
+
+- 使用雨云 API v2（`https://api.v2.rainyun.com`）查询域名与记录，并创建或更新默认线路记录。
+- 新版 Personal Access Token（以 `rainyun_pat_` 开头）自动使用 Bearer 认证，需要 `domain:read`、`domain:dns:read`、`domain:dns:write` 权限。
+- 域名必须使用雨云默认 NS；遇到使用自定义 NS 的域名或同主机同类型的暂停记录时会拒绝更新。
+- TTL 允许 60–28800 秒；填写 0 时新建使用 300 秒，更新沿用现有 TTL。
+
+#### Eranet（`eranet`）
+
+凭据：`access_instance_id`、`access_key_secret`、`zone`（均必填）；可选 `record_id`。
+
+- 使用 Eranet 域名级 API Key（域名管理 → API 设置），调用 `/api/dns/...` 的记录查询、新增与更新接口。
+- 参数采用 VCP 风格签名：按参数名排序并进行 RFC 3986 编码，`HMAC-SHA1` 的 key 为 `AccessKeySecret + "&"`。
+- API Key 与服务商域名绑定且没有域名列表接口，因此必须填写根域名，并且每个配置项只能对应一个根域；同名同类型存在多条记录时可用 `record_id` 指定。
+- TTL 允许 1–2147483647 秒；填写 0 时新建使用 600 秒，更新沿用现有 TTL。实际下限按套餐可能为 1/10/60/600 秒。
+- 官方文档：[Eranet 域名解析 API](https://help.eranet.com/domain/resolve/20260407145050/)。
+
+#### Namecheap（`namecheap`）
+
+凭据：`ddns_password`、`zone`（均必填）。
+
+- 使用 Namecheap 原生动态 DNS 更新接口（`https://dynamicdns.park-your-domain.com/update`），密码在 Advanced DNS 的 Dynamic DNS 区域按域名生成。
+- 仅支持 IPv4 `A` 记录，且 TTL 必须为 `0`；配置校验会拒绝启用 IPv6 或填写非零 TTL。目标记录需要先在 Namecheap 面板设置为 `A + Dynamic DNS Record`。
+- 不使用 Namecheap API Key 模式：其静态 IP 白名单不适合动态地址；动态 DNS 接口没有读取能力，每次触发都会发出更新请求。
+- TTL 与 IPv6 能力通过元数据 `supports_ttl=false`、`supports_ipv6=false` 暴露给页面和配置校验。
+- 官方说明：[Dynamic DNS 更新说明](https://www.namecheap.com/support/knowledgebase/article.aspx/29/11/how-to-dynamically-update-the-hosts-ip-with-an-http-request/)。
+
+#### DNSLA（`dnsla`）
+
+凭据：`api_id`、`api_secret`；可选 `zone`、`record_id`。
+
+- 使用 DNSLA API 与 HTTP Basic Auth（`APIID:API 密钥`）；需要先在控制台开通 API 权限并完成 IP 白名单配置。
+- 通过域名列表与记录列表接口分页查询，再按记录 ID 新增或更新；同名同类型存在多条默认线路记录时可用 `record_id` 指定。
+- TTL 允许 1–4294967295 秒；填写 0 时新建使用 600 秒，更新沿用现有 TTL。实际最低值受套餐 `minTTL` 限制（常见为免费 300、专业 60、企业 10、旗舰 1）。
+
+#### Gcore DNS（`gcore`）
+
+凭据：`api_key`；可选 `zone`。
+
+- 使用 Gcore API（`https://api.gcore.com`）与 `Authorization: APIKey <token>` 认证；Token 需要 Managed DNS 写入权限。
+- 先分页查询 Zone，再通过 `/dns/v2` 的 RRset 接口查询、创建与替换记录。
+- 为避免破坏高级配置，若 RRset 带 `pickers`、顶层或记录级 `meta`、`filter_set_id`，或包含禁用记录，后端会拒绝更新。普通多值 RRset 会被替换为当前单个地址。
+- TTL 允许 1–4294967295 秒；填写 0 时新建使用 60 秒，更新沿用现有 TTL。官方未公开明确范围，建议使用常规较小值。
+- 官方文档：[Gcore DNS](https://gcore.com/docs/dns/)。
+
+#### 腾讯云 EdgeOne（`edgeone`）
+
+凭据：`secret_id`、`secret_key`；可选 `token`（STS 临时凭证）、`zone`、`record_id`。
+
+- 使用 EdgeOne（TEO）API 与 TC3-HMAC-SHA256 签名，接口版本 `2022-09-01`；支持查询站点与记录、创建记录和修改记录。
+- 只支持 `Type=full`（NS 接入）且状态为 active 的站点；别名/CNAME 接入站点无法管理权威 DNS 记录。同名同类型存在多条记录时可用 `record_id` 指定。
+- TTL 允许 60–86400 秒；填写 0 时新建使用 300 秒，更新沿用现有 TTL。
+- 官方文档：[腾讯云 EdgeOne](https://cloud.tencent.com/document/product/1552)。
+
+#### 时代互联（Now.cn，`shidai`）
+
+凭据：`access_instance_id`、`access_key_secret`、`zone`（均必填）；可选 `record_id`。
+
+- 使用时代互联域名级 API Key，与 Eranet/Tnet.hk 属于同源 VCP 签名协议，但品牌账号、凭据与入口相互独立。
+- 默认接入点为 `https://api.now.cn`，记录接口路径为 `/api/Dns/...`，请求同时携带 `IDDomain` 与 `AccessInstanceID`。
+- 没有域名列表接口，必须填写根域名；每个配置项仅支持一个根域。同名同类型存在多条记录时可填写 `record_id`。
+- TTL 允许 1–2147483647 秒；填写 0 时新建使用 600 秒，更新沿用现有 TTL。实际下限按套餐可能为 1/10/60/600 秒。
+- 官方文档：[时代互联域名解析 API](https://help.now.cn/domain/resolve/20260310102214/)。
+
+#### 阿里云 ESA（`aliesa`）
+
+凭据：`access_key_id`、`access_key_secret`；可选 `security_token`、`endpoint`、`zone`。
+
+- 使用阿里云 ESA API（`2024-09-10`）、查询参数与 ACS3-HMAC-SHA256 签名；需要 `esa:ListSites`、`esa:ListRecords`、`esa:CreateRecord`、`esa:UpdateRecord` 等权限。
+- 默认接入点 `https://esa.cn-hangzhou.aliyuncs.com`；`endpoint` 可填写 `cn-hangzhou`、`ap-southeast-1` 或完整 URL。
+- ESA 将 A 与 AAAA 合并存储在同一 `A/AAAA` 记录中，数据值为逗号分隔的地址列表。后端更新 IPv4 时保留现有 IPv6，更新 IPv6 时保留现有 IPv4；同名 `A/AAAA` 记录多于一条时会报错。
+- 只支持 NS 接入且状态为 active 的站点，拒绝 CNAME 接入站点。更新 Proxied 记录时保留其代理状态；Proxied 记录不支持调整 TTL（会记录警告并沿用现有 TTL）。
+- TTL 允许 1–86400 秒；填写 0 时新建使用 600 秒，更新沿用现有 TTL。1 表示自动，常规允许值为 30–86400 秒。
+- 官方文档：[阿里云 ESA](https://help.aliyun.com/zh/edge-security-acceleration/)。
+
+#### Tnet.hk（`tnethk`）
+
+凭据：`access_instance_id`、`access_key_secret`、`zone`（均必填）；可选 `record_id`。
+
+- 使用 Tnet.hk 域名级 API Key（默认 `https://www.tnet.hk`，接口路径 `/api/dns/...`）与 VCP 风格 HMAC-SHA1 签名；实例 ID 与 Secret 按域名逐一授权。
+- 与 Eranet、时代互联同源，但没有公开的域名枚举接口，必须填写根域名；每个配置项仅支持一个根域。同名同类型存在多条记录时可填写 `record_id`。
+- TTL 允许 1–2147483647 秒；填写 0 时新建使用 600 秒，更新沿用现有 TTL。官方未公开范围，建议使用 600 等常规值。
+- 官方文档：[Tnet.hk 域名解析 API](https://help.tnet.hk/domain/resolve/20260403163405/)。
+
+#### 自定义 Callback（`callback`）
+
+凭据：`url`（必填）；可选 `method`（GET/POST）、`body`、`headers`（JSON 字符串对象）。
+
+- 这是更新流程本身，不是 DNS 服务商：每个域名按检测到的地址各发送一次 HTTP 请求，HTTP 2xx 视为成功。它与全局 Webhook 不同，后者只在更新完成后发送通知。
+- URL、请求体和请求头值支持占位符 `#{ip}`、`#{domain}`、`#{type}`、`#{ttl}`、`#{family}`、`#{timestamp}`；URL 中的占位符会进行百分号编码，请求体与请求头按原文写入。
+- `method` 留空时根据 `body` 是否为空自动选择 GET 或 POST；POST 正文非空且未显式指定 `Content-Type` 时，合法 JSON 使用 `application/json`，否则使用 `application/x-www-form-urlencoded`。
+- 由于守护进程要求每个启用的协议族至少配置一个域名，Callback 仍需为 IPv4/IPv6 填写域名；每个域名会单独触发请求。
+- TTL 只作为 `#{ttl}` 变量传出，不参与服务商记录设置；`0` 表示未设置，允许范围为 1–86400 秒。
+
 ### Webhook
 
 每个 DNS 条目维护自己的失败计数。DNS 记录实际更新成功会触发通知；存在失败时连续失败计数递增，只有达到第 3 次时才发送，成功结果会把计数清零。单独的“记录无变化”不会触发通知；如果同一轮里另一个协议族更新成功，未变化的协议族在占位符中会得到“未改变”。
@@ -259,13 +427,19 @@ Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中�
 
 - **P0（已实现）**：Cloudflare
 - **P1（已实现）**：阿里云 DNS、腾讯云 DNSPod（API 3.0）、DNSPod Token（传统 API）、华为云 DNS、百度智能云 BCD
-- **P2（计划中）**：阿里云 ESA、Callback、Porkbun、GoDaddy、Namecheap、NameSilo、Dynadot、DNSLA、时代互联、Eranet、Tnethk、Gcore、EdgeOne、IBM NS1 Connect、雨云、deSEC
+- **P2（已实现）**：deSEC、Porkbun、NameSilo、GoDaddy、IBM NS1 Connect、Dynadot、雨云、Eranet、Namecheap、DNSLA、Gcore DNS、腾讯云 EdgeOne、时代互联（Now.cn）、阿里云 ESA、Tnet.hk、自定义 Callback
 
 ## 当前限制
 
-- P2 服务商尚未接入。
 - 未实现 Zone 列表和记录相关的跨轮缓存；每次需要核对时都会重新调用服务商查询接口。账号域名很多或更新频繁时，建议填写可选字段 `zone` 并留意服务商限流。
 - 百度智能云目前只接入域名服务 BCD，不包含公网智能云解析 DNS。
+- Namecheap 仅支持 IPv4 `A` 记录且不支持 TTL；不支持 IPv6 或非零 TTL 的条目会在配置校验时被拒绝。
+- Dynadot 与 Namecheap 使用原生动态 DNS 接口，没有记录读取能力，每次触发都会写入；Dynadot 的 TTL 按支持档位向下取整。
+- Eranet、时代互联与 Tnet.hk 的 API Key 按域名授权，没有域名枚举接口，必须填写一个根域名；无法从 FQDN 自动推断真实 Zone。
+- Eranet、时代互联与 Tnet.hk 的同名同类型多记录，以及 DNSLA、EdgeOne 等场景，可通过可选 `record_id` 指定目标；未指定且存在多条候选时会报错而不是任意选择。
+- Gcore 会拒绝更新带高级配置（`pickers`、`meta`、`filter_set_id`、禁用记录）的 RRset；简单多值 RRset 会被折叠为当前单个地址。
+- 腾讯云 EdgeOne 只支持 `full`（NS 接入）站点；阿里云 ESA 不支持 CNAME 接入站点，其 `A/AAAA` 记录同时保存两个地址族；雨云不支持使用自定义 NS 的域名。
+- Callback 不是 DNS 服务商，只发送自定义 HTTP 请求；它要求每个启用的协议族至少填写一个域名，TTL 仅作为变量传递。
 - `url` 检测和 HTTPS API 请求使用系统根证书。Zig 会读取常见的 `/etc/ssl/certs/ca-certificates.crt`；证书过期或缺失时请求会失败。
 - 未实现跳过证书校验、绑定指定出口网卡、自定义 IPv6 提取正则、代理设置与可配置 HTTP 超时。
 - 日志暂无自动轮转；KoolCenter 插件在每次启停/重载操作前会清空插件日志。
@@ -273,9 +447,11 @@ Webhook 请求失败只写日志，不改变 DNS 同步结果。若请求头中�
 
 ## 验证状态
 
-- 单元测试覆盖 ACS3-HMAC-SHA256 官方通用签名向量、阿里云 query 向量、华为云 SDK-HMAC-SHA256 官方 SDK 向量、腾讯云 TC3-HMAC-SHA256 向量、BCE v1 BCD 向量，以及域名后缀匹配、签名排序和编码等辅助逻辑。
-- 使用独立实现的签名校验 mock 服务，对六家服务商逐一完成端到端验证：自动探测 Zone、查询、更新已有 A 记录、创建 A/AAAA 记录、指定 TTL、二次运行无变化跳过，以及可选 `zone` 覆盖。
-- 尚未使用真实云账号和密钥对五家新增服务商执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量与权限差异需以真实服务商返回为准。
+- 单元测试覆盖各服务商签名与请求构造向量（包括 ACS3-HMAC-SHA256、腾讯云 TC3-HMAC-SHA256、BCE v1 和 VCP HMAC-SHA1），以及域名后缀匹配、签名排序、查询编码、记录合并等辅助逻辑。
+- 使用独立实现的签名校验 mock 服务，对 P2 的 16 家服务商完成端到端验证：A/AAAA 查询、更新已有记录、创建新记录、TTL 处理、请求头与响应头处理，以及 Callback 的 GET/POST、占位符和请求头处理。
+- Cloudflare 与 P1 新增的五家服务商也通过本地 mock 完成更新、创建、TTL 和地址未变化跳过验证；核心 HTTP 响应头改动后，对五家 P1 服务商执行了更新与地址未变化跳过回归，并对 Cloudflare 执行了更新与 Webhook 回归。
+- `0.3.0` 的 aarch64 构建已安装到 TX-AX6000（MTK 平台），并通过本地 mock 对 22 家服务商完成目标机端到端验证：22 个 IPv4 条目与 20 个启用的 IPv6 条目全部成功，Callback 收到对应请求；测试后已恢复插件禁用与默认空配置。armv7 构建已完成但不具备 armv7 设备，未做实机运行验证。
+- 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
 
 ## 与 KoolCenter 插件的关系
 

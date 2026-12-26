@@ -68,8 +68,13 @@ pub fn validate(cfg: *const Config) !void {
             else => return error.InvalidCredentials,
         }
 
-        if (entry.ttl != 0 and (entry.ttl < meta.ttl_min or entry.ttl > meta.ttl_max)) {
+        if (entry.ttl != 0 and
+            (!meta.supports_ttl or entry.ttl < meta.ttl_min or entry.ttl > meta.ttl_max))
+        {
             return error.InvalidTtl;
+        }
+        if (entry.ipv6.enable and !meta.supports_ipv6) {
+            return error.ProviderIpv6Unsupported;
         }
         try validateIpConfig(entry.ipv4);
         try validateIpConfig(entry.ipv6);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- 新增 deSEC、Porkbun、NameSilo、GoDaddy、IBM NS1 Connect、Dynadot、雨云、Eranet、Namecheap、DNSLA、Gcore DNS、腾讯云 EdgeOne、时代互联（Now.cn）、阿里云 ESA、Tnet.hk 与自定义 Callback，共支持 22 家服务商。
+- 服务商元数据新增 `supports_ttl`、`supports_ipv6`、`endpoint` 等能力字段；配置校验会按服务商能力拒绝不支持的 IPv6 和非零 TTL。
+- HTTP 客户端保留响应头并新增读取接口，用于 NS1 `Link` 分页；通用辅助模块新增参数编码、HMAC-SHA1 与 Base64。
+- Namecheap 使用原生动态 DNS 接口，仅支持 IPv4 A 且不支持 TTL；Eranet、时代互联与 Tnet.hk 使用域名级 VCP 签名 API；阿里云 ESA 在合并的 `A/AAAA` 记录中保留另一地址族；Gcore 拒绝覆盖带高级配置的 RRset；Callback 支持自定义 GET/POST、占位符与请求头。
+- 补充 16 家新服务商的签名单测与独立 mock 端到端验证，对 22 家服务商执行本地 mock 回归，并在 TX-AX6000 上完成目标机 mock 验证。
+
 ## 0.2.0
 
 - 新增阿里云 DNS、腾讯云 DNSPod、DNSPod Token、华为云 DNS 与百度智能云 BCD 服务商。

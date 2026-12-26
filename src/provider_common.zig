@@ -11,6 +11,11 @@ pub const Outcome = struct {
     message: []const u8 = "",
 };
 
+pub const Param = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
 pub fn finalize(outcome: *Outcome) void {
     if (outcome.failed > 0) {
         outcome.kind = .failed;
@@ -78,6 +83,19 @@ pub fn hmacSha1Hex(alloc: Allocator, key: []const u8, message: []const u8) ![]u8
     return alloc.dupe(u8, &hex);
 }
 
+pub fn hmacSha1(alloc: Allocator, key: []const u8, message: []const u8) ![]u8 {
+    var mac: [std.crypto.auth.hmac.HmacSha1.mac_length]u8 = undefined;
+    std.crypto.auth.hmac.HmacSha1.create(&mac, message, key);
+    return alloc.dupe(u8, &mac);
+}
+
+pub fn base64Encode(alloc: Allocator, input: []const u8) ![]u8 {
+    const length = std.base64.standard.Encoder.calcSize(input.len);
+    const out = try alloc.alloc(u8, length);
+    _ = std.base64.standard.Encoder.encode(out, input);
+    return out;
+}
+
 /// RFC 3986 percent-encoding used by the cloud provider canonical requests.
 /// Unreserved characters are left untouched; all other bytes are encoded.
 /// When `keep_slash` is set, '/' is also left untouched (URL paths).
@@ -99,6 +117,62 @@ pub fn percentEncode(alloc: Allocator, input: []const u8, keep_slash: bool) ![]u
         }
     }
     return out.toOwnedSlice(alloc);
+}
+
+/// Canonical query string: RFC 3986 encoded, sorted by encoded key then value.
+pub fn canonicalQuery(alloc: Allocator, params: []const Param) ![]u8 {
+    const Encoded = struct {
+        key: []const u8,
+        value: []const u8,
+    };
+    const encoded = try alloc.alloc(Encoded, params.len);
+    for (params, 0..) |param, index| {
+        encoded[index] = .{
+            .key = try percentEncode(alloc, param.key, false),
+            .value = try percentEncode(alloc, param.value, false),
+        };
+    }
+    std.mem.sort(Encoded, encoded, {}, struct {
+        fn less(_: void, a: Encoded, b: Encoded) bool {
+            const order = std.mem.order(u8, a.key, b.key);
+            if (order == .lt) return true;
+            if (order == .gt) return false;
+            return std.mem.lessThan(u8, a.value, b.value);
+        }
+    }.less);
+    var out: std.ArrayList(u8) = .empty;
+    for (encoded, 0..) |item, index| {
+        if (index > 0) try out.append(alloc, '&');
+        try out.appendSlice(alloc, item.key);
+        try out.append(alloc, '=');
+        try out.appendSlice(alloc, item.value);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Form-style query/body encoding preserving the caller's order.
+pub fn formEncode(alloc: Allocator, params: []const Param) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (params, 0..) |param, index| {
+        if (index > 0) try out.append(alloc, '&');
+        try out.appendSlice(alloc, try percentEncode(alloc, param.key, false));
+        try out.append(alloc, '=');
+        try out.appendSlice(alloc, try percentEncode(alloc, param.value, false));
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "canonical query sorts encoded names and form encode preserves order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const params = [_]Param{
+        .{ .key = "z", .value = "a b" },
+        .{ .key = "a", .value = "x" },
+        .{ .key = "a", .value = "b" },
+    };
+    try std.testing.expectEqualStrings("a=b&a=x&z=a%20b", try canonicalQuery(alloc, &params));
+    try std.testing.expectEqualStrings("z=a%20b&a=x&a=b", try formEncode(alloc, &params));
 }
 
 test "percent encode follows RFC 3986" {
@@ -130,6 +204,12 @@ test "hmac sha1 matches RFC 2202 vector" {
         "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79",
         try hmacSha1Hex(arena.allocator(), "Jefe", "what do ya want for nothing?"),
     );
+}
+
+test "base64 encoding matches standard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("Zm9vYmFy", try base64Encode(arena.allocator(), "foobar"));
 }
 
 test "hmac sha256 matches RFC 4231 vector" {
