@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1
+
+- 新增 LiteSSL（亚数 TrustAsia）免费 CA 预设：生产 ACME 目录为 `https://acme.litessl.com/acme/v2/directory`，免费支持通配符与多域名，ACME 接入要求 EAB，不提供公开测试目录。
+- 移除 ZeroSSL 兼容预设。ZeroSSL 官方 2027 定价页确认免费计划自 2027-01-01 起包含 3 张证书、0 张通配符；网页端与 REST API 当日执行，ACME 限制计划在 2027 年 Q1 晚些时候开始执行；请改用 Let's Encrypt 或 LiteSSL 等预设。
+- CA 预设新增 `max_domains` 元数据，LiteSSL 设为 25；配置校验会拒绝超过该上限的证书任务，并补充对应错误文案和单元测试。
+- 页面 CA、EAB 与证书域名说明补充 LiteSSL、EAB 生成与 IP 白名单提示，并校验单张证书域名上限；更新模拟 `providers` 元数据与 Playwright 用例。
+- 使用启用 `externalAccountBindingRequired` 的本地 Pebble 配置，验证 kid/HMAC EAB 账户注册以及根域与通配符证书签发；0.4.1 内核与页面已部署到 TX-AX6000，目标机 CA 预设为 4 个且不含 ZeroSSL，生产配置校验和与旧日志保留。
+
 ## 0.4.0
 
 - 修复 IP 变化时 `last_ip` 在常驻 arena 中逐次累积导致守护进程常驻内存持续增长的问题；运行时状态改存于内联固定缓冲区，不再为每次地址变化分配堆内存。

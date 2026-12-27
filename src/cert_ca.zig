@@ -9,6 +9,7 @@ pub const Preset = struct {
     production_url: []const u8 = "",
     staging_url: []const u8 = "",
     requires_eab: bool = false,
+    max_domains: u16 = 0,
     warning: []const u8 = "",
 };
 
@@ -27,11 +28,12 @@ pub const all = [_]Preset{
         .requires_eab = true,
     },
     .{
-        .id = "zerossl",
-        .title = "ZeroSSL（兼容）",
-        .production_url = "https://acme.zerossl.com/v2/DV90",
+        .id = "litessl",
+        .title = "LiteSSL",
+        .production_url = "https://acme.litessl.com/acme/v2/directory",
         .requires_eab = true,
-        .warning = "ZeroSSL 免费计划自 2027-01-01 起将不再包含通配符证书，ACME 配额调整预计在 2027 年第一季度末执行；仅建议在现有免费账户仍可使用期间作为兼容选项。",
+        .max_domains = 25,
+        .warning = "LiteSSL 由亚数 TrustAsia 提供，免费支持通配符证书；单张证书最多 25 个域名（通配符按一个计），ACME 接入必须使用 EAB。免费证书有效期可能调整，以实际签发结果为准；非生产目录请在控制台查看后改用自定义 ACME 目录。",
     },
     .{
         .id = "custom",
@@ -67,7 +69,15 @@ test "CA presets resolve default and staging directories" {
         resolveDirectoryUrl(letsencrypt, true, ""),
     );
     try std.testing.expect(find("google-trust-services").?.requires_eab);
-    try std.testing.expect(find("zerossl").?.warning.len > 0);
+    const litessl = find("litessl") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "https://acme.litessl.com/acme/v2/directory",
+        litessl.production_url,
+    );
+    try std.testing.expectEqualStrings("", litessl.staging_url);
+    try std.testing.expect(litessl.requires_eab);
+    try std.testing.expectEqual(@as(u16, 25), litessl.max_domains);
+    try std.testing.expect(litessl.warning.len > 0);
     try std.testing.expectEqualStrings("", resolveDirectoryUrl(find("custom").?, false, ""));
     try std.testing.expectEqualStrings(
         "https://example.test/directory",

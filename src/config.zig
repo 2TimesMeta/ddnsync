@@ -166,6 +166,9 @@ pub fn validate(cfg: *const Config) !void {
         }
 
         if (cert.domains.len == 0) return error.MissingCertificateDomains;
+        if (preset.max_domains > 0 and cert.domains.len > preset.max_domains) {
+            return error.CertificateDomainLimitExceeded;
+        }
         for (cert.domains, 0..) |domain, domain_index| {
             validateCertificateDomain(domain) catch return error.InvalidCertificateDomain;
             for (cert.domains[0..domain_index]) |previous| {
@@ -877,6 +880,33 @@ test "certificate config rejects unknown CA and missing DNS references" {
         \\ "domains":["example.com"]}}]}}
     , .{base});
     try std.testing.expectError(error.InvalidCertificateCa, parseConfig(alloc, unknown_ca));
+}
+
+test "LiteSSL certificate task enforces the 25 domain limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base =
+        \\{"version":1,"dns":[{"id":"dns1","provider":"cloudflare",
+        \\ "credentials":{"api_token":"t"},"ipv4":{"enable":false},"ipv6":{"enable":false}}],
+        \\ "certificates":[{"id":"c1","ca":"litessl","terms_of_service_agreed":true,
+        \\ "dns_entry_id":"dns1","domains":[
+    ;
+    var domains: std.ArrayList(u8) = .empty;
+    for (0..25) |index| {
+        if (index > 0) try domains.append(alloc, ',');
+        try domains.print(alloc, "\"d{}.example.com\"", .{index});
+    }
+    const exactly_limit = try std.fmt.allocPrint(alloc, "{s}{s}]}}]}}", .{ base, domains.items });
+    _ = try parseConfig(alloc, exactly_limit);
+
+    try domains.append(alloc, ',');
+    try domains.print(alloc, "\"d25.example.com\"", .{});
+    const over_limit = try std.fmt.allocPrint(alloc, "{s}{s}]}}]}}", .{ base, domains.items });
+    try std.testing.expectError(
+        error.CertificateDomainLimitExceeded,
+        parseConfig(alloc, over_limit),
+    );
 }
 
 test "old clients keep certificate tasks and new masked EAB secrets are cleared" {

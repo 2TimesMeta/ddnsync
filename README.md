@@ -2,7 +2,7 @@
 
 DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，使用 Zig 实现并静态链接。它负责获取公网 IP、调用 DNS 服务商接口更新解析记录、发送 Webhook，并可通过 DNS-01 自动申请与续期证书；不内置 Web 服务。管理界面由独立的 KoolCenter 插件提供，配置与运行时状态均为 JSON。
 
-- 当前版本：`0.4.0`
+- 当前版本：`0.4.1`
 - 当前已接入的服务商（共 22 家）：Cloudflare、阿里云 DNS、腾讯云 DNSPod、DNSPod Token（传统 API）、华为云 DNS、百度智能云 BCD、deSEC、Porkbun、NameSilo、GoDaddy、IBM NS1 Connect、Dynadot、雨云、Eranet、Namecheap、DNSLA、Gcore DNS、腾讯云 EdgeOne、时代互联（Now.cn）、阿里云 ESA、Tnet.hk、自定义 Callback
 - 许可证：MIT
 - 插件仓库：[koolcenter_ddnsync](https://github.com/2TimesMeta/koolcenter_ddnsync)
@@ -13,7 +13,7 @@ DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，�
 - **多服务商**：支持上述 22 家服务商；多数支持自动探测所属域名，也可用可选字段 `zone` 指定主域名。不同服务商的认证方式、TTL 范围、IPv6 支持与记录限制由 `providers` 元数据描述，配置校验会强制执行这些限制。
 - **Cloudflare**：支持 API Token 或 Global API Key（邮箱 + Key）认证；自动探测 Zone，也可手动填写 `zone_id`。
 - **特殊接入**：自定义 Callback 可按 IP 变化调用任意 HTTP 接口；Namecheap 与 Dynadot 使用官方动态 DNS 密码接口；Eranet／时代互联／Tnet.hk 使用域名级 API Key。
-- **DNS-01 证书**：内置 Zig 原生 ACME 客户端，通过除 Callback 外的 21 家 DNS 服务商 TXT API 自动申请与续期免费通配符证书；内置 Let's Encrypt、Google Trust Services（EAB）与 ZeroSSL（兼容）预设及自定义 ACME 目录。只输出证书文件，不修改路由器管理 HTTPS。
+- **DNS-01 证书**：内置 Zig 原生 ACME 客户端，通过除 Callback 外的 21 家 DNS 服务商 TXT API 自动申请与续期免费通配符证书；内置 Let's Encrypt、Google Trust Services（EAB）、LiteSSL（EAB）预设及自定义 ACME 目录。只输出证书文件，不修改路由器管理 HTTPS。
 - **调度**：按 `interval_secs` 检测 IP；IP 变化时立即更新，IP 未变化时每 `cache_times` 次检测向服务商核对一次。
 - **DNS 条目开关**：每个条目可独立启用或暂停；暂停后保留配置，但跳过检测、同步与通知。
 - **HTTP 请求控制**：可配置单次请求超时（1–120 秒）与读取请求重试次数（0–5 次）；仅 GET / HEAD 请求自动重试，Webhook 使用独立的重试策略。
@@ -214,8 +214,10 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 | --- | --- | --- | --- |
 | `letsencrypt` | Let's Encrypt，默认推荐 | 否 | 支持 `staging=true` |
 | `google-trust-services` | Google Trust Services；首次注册账户需在 Google Cloud 启用 Public CA API 并创建 EAB 凭据 | 是 | 支持 `staging=true` |
-| `zerossl` | ZeroSSL 兼容选项；其免费计划已宣布自 2027-01-01 起不再包含通配符证书 | 是 | 不支持 |
+| `litessl` | LiteSSL（亚数 TrustAsia）；免费支持通配符与多域名，生产目录为 `https://acme.litessl.com/acme/v2/directory`，首次注册账户需在 LiteSSL 控制台生成 EAB | 是 | 不支持；控制台提供的非生产目录请改用 `custom` |
 | `custom` | 自定义 ACME 目录；`directory_url` 必填且必须以 `https://` 开头 | 视目录而定 | 不适用 |
+
+0.4.1 起不再内置 ZeroSSL 预设。ZeroSSL 官方 2027 定价页确认免费计划自 2027-01-01 起包含 3 张证书、0 张通配符；网页端与 REST API 当日执行，ACME 限制计划在 2027 年 Q1 晚些时候开始执行。
 
 每个任务的主要字段：
 
@@ -223,6 +225,7 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 - `eab_kid`、`eab_hmac_key`：EAB 凭据，两项必须同时填写。`eab_hmac_key` 在 `config get` 中显示为 `********`，保存时保持该掩码可沿用原值。同一 ACME 目录的任务共享一个账户；EAB 只在首次创建该账户时使用，后续任务可以留空。
 - `dns_entry_id`：引用 `dns` 数组中的一个条目，用于写入和清理 `_acme-challenge` TXT 记录。除 Callback 外的 21 家 DNS 服务商均支持；Callback 不是 DNS 服务商，配置校验会拒绝引用它的证书任务。
 - `domains`：支持的证书域名，必须由所引用的 DNS 凭据管理。通配符只允许最左侧的一级形式（如 `*.example.com`），且不包含根域本身；需要同时覆盖根域和通配符时应分别填写。
+- `litessl` 预设单张证书最多 25 个域名（通配符按一个计），保存配置时会直接拒绝超过上限的任务；预设不支持 `staging=true`。LiteSSL 控制台如提供非生产或专属目录，请改用 `custom` 并填写控制台显示的 `directory_url`。其 EAB 的 HMAC 仅展示一次，控制台的用户级 IP 白名单启用时需放行路由器出口 IP。
 - `enabled`、`auto_renew`：任务启用后在守护进程运行时自动处理。`auto_renew=true` 时，缺少证书的任务会自动首次申请，已有证书在到期前约三分之一有效期（最多 30 天）进入续期窗口。`enabled=false` 不自动运行；`auto_renew=false` 只保留手动“立即申请/续期”。首次自动检查在守护进程启动后约 30 秒进行，之后每小时一次；失败后 6 小时内不会自动重试。
 - `terms_of_service_agreed`：必须为 `true` 才会调用 CA；页面默认不勾选，需要用户主动确认。
 
@@ -585,13 +588,14 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 - 立即更新日志已在 TX-AX6000 上通过真实插件 `_api` 验证：内核空闲时请求后约 1–2 秒完成，日志分别出现 `Immediate update requested` 与 `Immediate update cycle finished`，插件侧同步写入可见操作记录；现有配置校验和保持不变。
 - Webhook URL 占位符值现在进行百分号编码。单元测试覆盖中文结果与 IPv6 地址；目标机使用独立临时配置验证失败阈值达到后发送 GET，中文结果在 URL 中正确编码并收到 HTTP 200。现有 Webhook 配置经插件 `webhook_test` API 发送测试通知，返回 HTTP 200（POST）。
 - 证书模块单元测试覆盖 DER/PEM、P-256 密钥与 PKCS#8、JWK/JWS、ES256、HS256 EAB、CSR、ACME 响应头解析、EAB 账户注册请求构造、证书有效期/指纹解析，以及证书配置校验、通配符域名、EAB 掩码合并与旧客户端兼容。
-- 使用本地 Pebble ACME 服务完成端到端签发验证：账户注册、订单、DNS-01、CSR/finalize、证书链下载以及根域 + 通配符证书均成功；证书管理器测试验证了账户文件、证书/私钥/链/元数据写入、续期窗口判断和过期判断。
+- 使用本地 Pebble ACME 服务完成端到端签发验证：账户注册、订单、DNS-01、CSR/finalize、证书链下载以及根域 + 通配符证书均成功；另使用启用 `externalAccountBindingRequired` 的 Pebble 配置，以 kid/HMAC 完成 EAB 账户注册并签发根域 + 通配符证书。证书管理器测试验证了账户文件、证书/私钥/链/元数据写入、续期窗口判断和过期判断。
 - 21 家 DNS 服务商的 TXT 适配器通过模块测试与注册表完整性测试，覆盖单记录、RRset 与整域写回的精确匹配、幂等和保留其它记录逻辑；未使用真实云账号逐家验证 TXT 写入。
 - 证书 worker 通过独立进程级测试：手动请求文件可被守护进程检测并处理；`auto_renew=true` 的任务在首次自动检查时也会处理；错误状态包含可读消息与失败码，并可被状态文件/CLI 读取。
-- 页面 Playwright 回归覆盖证书标签页、空状态、CA 预设与 ZeroSSL 警告、表单校验、保存与后端 ID 分配、有效期/文件路径显示、编辑、手动申请请求和删除确认；原有 DNS、Webhook 与服务启停回归仍通过。
+- 页面 Playwright 回归覆盖证书标签页、空状态、CA 预设与 LiteSSL 警告、表单校验、保存与后端 ID 分配、有效期/文件路径显示、编辑、手动申请请求和删除确认；原有 DNS、Webhook 与服务启停回归仍通过。LiteSSL 用例验证了生产目录提示、测试环境隐藏、EAB 提示、ZeroSSL 已移除以及 26 个域名时的上限拦截。
 - `0.4.0` 的 aarch64 内核、页面与桥接脚本已部署到 TX-AX6000（MTK 平台，aarch64）：perp 守护单实例运行，旧日志保留，启动日志出现 v0.4.0 与证书自动续期 worker；目标机 `providers` 返回 4 个 CA 预设与 21 个 TXT 服务商，`cert status` 返回空任务，未知任务请求返回 `CertificateTaskNotFound`。现有生产配置校验和不变，未在目标机创建证书任务或向公共 CA 发起签发。
+- `0.4.1` 的 aarch64 内核与页面已部署到 TX-AX6000：perp 守护单实例运行，旧日志保留，启动日志出现 v0.4.1 与证书自动续期 worker；目标机 `providers` 返回 4 个 CA 预设（`letsencrypt`、`google-trust-services`、`litessl`、`custom`，已无 ZeroSSL）与 21 个 TXT 服务商，LiteSSL 预设包含生产目录、EAB 要求与 25 域名上限；`cert status` 返回空任务。现有生产配置校验和不变，未在目标机创建证书任务或向公共 CA 发起签发。
 - 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
-- 证书模块尚未使用真实公共 CA（Let's Encrypt / Google Trust Services / ZeroSSL）和真实 DNS 账号完成线上签发；Pebble 验证不覆盖真实 DNS 传播、CAA、CA 配额、EAB 领取和白名单行为。
+- 证书模块尚未使用真实公共 CA（Let's Encrypt / Google Trust Services / LiteSSL）和真实 DNS 账号完成线上签发；Pebble 验证不覆盖真实 DNS 传播、CAA、CA 配额、EAB 领取和白名单行为。
 
 ## 与 KoolCenter 插件的关系
 

@@ -146,6 +146,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.MissingCertificateDomains => "请至少填写一个证书域名",
         error.InvalidCertificateDomain => "证书域名格式不正确",
         error.DuplicateCertificateDomain => "证书域名重复",
+        error.CertificateDomainLimitExceeded => "证书域名数量超过该 CA 的单张证书上限",
         error.InvalidCertificateEab => "EAB KID 与 HMAC 密钥需要同时填写",
         error.InvalidCertificateEmail => "ACME 账户邮箱格式不正确",
         error.MissingDnsEntry => "DNS 条目不存在",
@@ -279,5 +280,9 @@ test "shared error descriptions include provider and certificate errors" {
         describe(error.NamecheapIpNotWhitelisted),
     );
     try std.testing.expectEqualStrings("证书域名重复", describe(error.DuplicateDomain));
+    try std.testing.expectEqualStrings(
+        "证书域名数量超过该 CA 的单张证书上限",
+        describe(error.CertificateDomainLimitExceeded),
+    );
     try std.testing.expectEqualStrings("SomeUnmappedError", describe(error.SomeUnmappedError));
 }
