@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
@@ -16,6 +17,9 @@ const signed_headers = "content-type;host;x-tc-action";
 const zone_page_size: u64 = 100;
 const record_page_size: u64 = 1000;
 const default_ttl: u32 = 300;
+const txt_default_ttl: u32 = default_ttl;
+const txt_ttl_min: u32 = 60;
+const txt_ttl_max: u32 = 86400;
 
 const ApiError = struct {
     Code: []const u8 = "",
@@ -71,6 +75,11 @@ const ModifyResponse = struct {
         RequestId: []const u8 = "",
         Error: ?ApiError = null,
     } = .{},
+};
+
+const DeleteTxtRequest = struct {
+    ZoneId: []const u8,
+    RecordIds: []const []const u8,
 };
 
 const ZoneRef = struct {
@@ -413,6 +422,19 @@ fn modifyRecord(
     _ = try api.call(alloc, "ModifyDnsRecords", body, ModifyResponse);
 }
 
+fn deleteRecords(
+    api: *Api,
+    alloc: Allocator,
+    zone_id: []const u8,
+    record_id: []const u8,
+) !void {
+    const body = try std.json.Stringify.valueAlloc(alloc, DeleteTxtRequest{
+        .ZoneId = zone_id,
+        .RecordIds = &.{record_id},
+    }, .{});
+    _ = try api.call(alloc, "DeleteDnsRecords", body, ModifyResponse);
+}
+
 pub fn updateFamily(
     entry: *const config.DnsEntry,
     client: *std.http.Client,
@@ -557,6 +579,106 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return txt_default_ttl;
+    return @min(@max(ttl, txt_ttl_min), txt_ttl_max);
+}
+
+/// TXT values are single DNS records managed by RecordId. Only the default
+/// line is considered; other lines and other TXT values at the same name must
+/// never be selected for update or deletion.
+fn txtRecordMatches(record: Record, fqdn: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.Type, "TXT")) return false;
+    if (!std.ascii.eqlIgnoreCase(record.Name, fqdn)) return false;
+    const location = if (record.Location.len > 0) record.Location else "Default";
+    if (!std.ascii.eqlIgnoreCase(location, "Default")) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.Content), value);
+}
+
+fn txtRecordEnabled(record: Record) bool {
+    return record.Status.len == 0 or std.ascii.eqlIgnoreCase(record.Status, "enable");
+}
+
+fn resolveTxtZone(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+    logger: ?*Logger,
+) !ZoneRef {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const zones = try listZones(api, alloc);
+    return selectZone(alloc, fqdn, configured_zone, zones, logger);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        alloc,
+        context.now,
+        context.logger,
+    );
+    const zone = try resolveTxtZone(&api, alloc, context.entry, fqdn, context.logger);
+    const records = try listRecords(&api, alloc, zone.id, fqdn, "TXT");
+    for (records) |record| {
+        if (!txtRecordMatches(record, fqdn, request.value)) continue;
+        if (txtRecordEnabled(record)) return .unchanged;
+    }
+
+    const ttl = effectiveTxtTtl(request.ttl_seconds);
+    try createRecord(&api, alloc, zone.id, fqdn, "TXT", request.value, ttl);
+    if (context.logger) |log| {
+        log.info("EdgeOne: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        alloc,
+        context.now,
+        context.logger,
+    );
+    const zone = try resolveTxtZone(&api, alloc, context.entry, fqdn, context.logger);
+    const records = try listRecords(&api, alloc, zone.id, fqdn, "TXT");
+    var removed = false;
+    for (records) |record| {
+        if (!txtRecordMatches(record, fqdn, request.value)) continue;
+        if (record.RecordId.len == 0) return error.EdgeOneUnexpectedResponse;
+        try deleteRecords(&api, alloc, zone.id, record.RecordId);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("EdgeOne: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "edgeone",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_ttl_min,
+        .ttl_max = txt_ttl_max,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "EdgeOne TC3 authorization is deterministic" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -583,4 +705,46 @@ test "EdgeOne TC3 authorization is deterministic" {
         auth,
         "TC3-HMAC-SHA256 Credential=AKIDEXAMPLE000000000000000000000000/2026-12-26/teo/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=",
     ));
+}
+
+test "EdgeOne TXT capabilities and TTL fallback" {
+    try std.testing.expectEqualStrings("edgeone", txt_ops.provider);
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 60), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 86400), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 300), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 60), effectiveTxtTtl(10));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(100000));
+}
+
+test "EdgeOne TXT matching requires exact value, type, name and default line" {
+    const record = Record{
+        .RecordId = "record-1",
+        .Name = "_acme-challenge.example.com",
+        .Type = "TXT",
+        .Location = "Default",
+        .Content = "\"token-a\"",
+        .TTL = 300,
+        .Status = "enable",
+    };
+    try std.testing.expect(txtRecordMatches(record, "_acme-challenge.example.com", "token-a"));
+    try std.testing.expect(!txtRecordMatches(record, "_acme-challenge.example.com", "token-b"));
+    try std.testing.expect(txtRecordEnabled(record));
+
+    var other_line = record;
+    other_line.Location = "CN.BJ";
+    try std.testing.expect(!txtRecordMatches(other_line, "_acme-challenge.example.com", "token-a"));
+
+    var other_type = record;
+    other_type.Type = "A";
+    try std.testing.expect(!txtRecordMatches(other_type, "_acme-challenge.example.com", "token-a"));
+
+    var other_name = record;
+    other_name.Name = "_acme-challenge.other.example.com";
+    try std.testing.expect(!txtRecordMatches(other_name, "_acme-challenge.example.com", "token-a"));
+
+    var disabled = record;
+    disabled.Status = "disable";
+    try std.testing.expect(!txtRecordEnabled(disabled));
 }

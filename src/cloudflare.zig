@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
@@ -41,6 +42,22 @@ const RecordList = struct {
     success: bool = false,
     errors: []const ApiError = &.{},
     result: []const Record = &.{},
+    result_info: ?ResultInfo = null,
+};
+
+const ResultInfo = struct {
+    page: u32 = 1,
+    per_page: u32 = 100,
+    total_pages: u32 = 1,
+    total_count: u32 = 0,
+};
+
+const CreateTxtRequest = struct {
+    type: []const u8 = "TXT",
+    name: []const u8,
+    content: []const u8,
+    ttl: u32,
+    proxied: bool = false,
 };
 
 const Api = struct {
@@ -286,6 +303,107 @@ pub fn updateFamily(
 
     common.finalize(&outcome);
     return outcome;
+}
+
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return 60;
+    return @min(@max(ttl, 60), 86400);
+}
+
+fn listTxtRecords(api: *Api, alloc: Allocator, zone_id: []const u8, fqdn: []const u8) ![]Record {
+    var records: std.ArrayList(Record) = .empty;
+    var page: u32 = 1;
+    while (true) {
+        const path = try std.fmt.allocPrint(
+            alloc,
+            "/zones/{s}/dns_records?type=TXT&name={s}&per_page=100&page={d}",
+            .{ zone_id, fqdn, page },
+        );
+        const response = try api.get(path, alloc);
+        try api.checkHttp(response.status, "list TXT records");
+        const list = try parseJson(RecordList, alloc, response.body);
+        try api.checkSuccess(list.success, list.errors, "list TXT records");
+        try records.appendSlice(alloc, list.result);
+        const total_pages = if (list.result_info) |info| info.total_pages else 1;
+        if (total_pages == 0 or page >= total_pages) break;
+        page += 1;
+    }
+    return records.toOwnedSlice(alloc);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(context.entry, context.client, context.allocator, context.logger);
+    const fqdn = try common.lowerAscii(context.allocator, request.fqdn);
+    const zone_id = try findZone(&api, context.allocator, fqdn);
+    const records = try listTxtRecords(&api, context.allocator, zone_id, fqdn);
+    for (records) |record| {
+        if (std.mem.eql(u8, txt.normalizeTxtContent(record.content), request.value)) {
+            return .unchanged;
+        }
+    }
+
+    const body = try std.json.Stringify.valueAlloc(
+        context.allocator,
+        CreateTxtRequest{
+            .name = fqdn,
+            .content = request.value,
+            .ttl = effectiveTxtTtl(request.ttl_seconds),
+        },
+        .{},
+    );
+    const path = try std.fmt.allocPrint(context.allocator, "/zones/{s}/dns_records", .{zone_id});
+    const response = try api.send(.POST, path, body, context.allocator);
+    try api.checkHttp(response.status, "create TXT record");
+    const status = try parseJson(ApiStatus, context.allocator, response.body);
+    try api.checkSuccess(status.success, status.errors, "create TXT record");
+    if (context.logger) |log| {
+        log.info("Cloudflare: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(context.entry, context.client, context.allocator, context.logger);
+    const fqdn = try common.lowerAscii(context.allocator, request.fqdn);
+    const zone_id = try findZone(&api, context.allocator, fqdn);
+    const records = try listTxtRecords(&api, context.allocator, zone_id, fqdn);
+    var removed = false;
+    for (records) |record| {
+        if (!std.mem.eql(u8, txt.normalizeTxtContent(record.content), request.value)) continue;
+        const path = try std.fmt.allocPrint(
+            context.allocator,
+            "/zones/{s}/dns_records/{s}",
+            .{ zone_id, record.id },
+        );
+        const response = try api.send(.DELETE, path, "", context.allocator);
+        try api.checkHttp(response.status, "delete TXT record");
+        const status = try parseJson(ApiStatus, context.allocator, response.body);
+        try api.checkSuccess(status.success, status.errors, "delete TXT record");
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Cloudflare: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "cloudflare",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = 60,
+        .ttl_max = 86400,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
+test "cloudflare TXT capabilities and TTL clamp" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expectEqual(@as(u32, 60), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 60), effectiveTxtTtl(10));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(100000));
 }
 
 test "lowercase domain helper" {

@@ -7,6 +7,7 @@ const http = @import("http.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
+const txt = @import("dns_txt.zig");
 
 const default_base = "https://www.eranet.com";
 const default_ttl: u32 = 600;
@@ -308,6 +309,20 @@ const Api = struct {
         };
         _ = try self.call(alloc, "UpdateDomainRecord", &params, now, "update DNS record");
     }
+
+    fn deleteRecord(
+        self: *Api,
+        alloc: Allocator,
+        zone: []const u8,
+        id: []const u8,
+        now: i64,
+    ) !void {
+        const params = [_]common.Param{
+            .{ .key = "Domain", .value = zone },
+            .{ .key = "Id", .value = id },
+        };
+        _ = try self.call(alloc, "DeleteDomainRecord", &params, now, "delete DNS record");
+    }
 };
 
 fn parseJson(comptime T: type, alloc: Allocator, body: []const u8) !T {
@@ -363,6 +378,27 @@ fn ipEqual(expected: []const u8, actual: []const u8) bool {
 fn hostMatches(record_host: []const u8, desired_host: []const u8) bool {
     const left = if (record_host.len == 0) "@" else record_host;
     return std.ascii.eqlIgnoreCase(left, desired_host);
+}
+
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return default_ttl;
+    return @min(@max(ttl, 1), max_ttl);
+}
+
+fn isTxtMatch(record: Record, host: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.record_type, "TXT")) return false;
+    if (!hostMatches(record.host, host)) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.value), value);
+}
+
+fn requiredZone(entry: *const config.DnsEntry, alloc: Allocator) ![]const u8 {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone") orelse
+        return error.EranetZoneRequired;
+    return common.normalizeName(alloc, configured_zone);
 }
 
 fn trimForLog(body: []const u8) []const u8 {
@@ -503,6 +539,59 @@ pub fn updateFamily(
     return outcome;
 }
 
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const zone = try requiredZone(context.entry, alloc);
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    if (!common.zoneMatches(fqdn, zone)) return error.EranetZoneMismatch;
+    const host = try common.relativeHost(alloc, fqdn, zone);
+    var api = try Api.init(context.entry, context.client, alloc, context.io, context.logger);
+    const records = try api.describeRecords(alloc, zone, context.now);
+    for (records) |record| {
+        if (isTxtMatch(record, host, request.value)) return .unchanged;
+    }
+    const ttl = effectiveTxtTtl(request.ttl_seconds);
+    try api.addRecord(alloc, zone, host, "TXT", request.value, ttl, context.now);
+    if (context.logger) |log| {
+        log.info("Eranet: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const zone = try requiredZone(context.entry, alloc);
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    if (!common.zoneMatches(fqdn, zone)) return error.EranetZoneMismatch;
+    const host = try common.relativeHost(alloc, fqdn, zone);
+    var api = try Api.init(context.entry, context.client, alloc, context.io, context.logger);
+    const records = try api.describeRecords(alloc, zone, context.now);
+    var removed = false;
+    for (records) |record| {
+        if (!isTxtMatch(record, host, request.value)) continue;
+        try api.deleteRecord(alloc, zone, record.id, context.now);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Eranet: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "eranet",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = 1,
+        .ttl_max = max_ttl,
+        .requires_zone = true,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "Eranet signature matches the v2 HMAC-SHA1 vector" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -546,4 +635,48 @@ test "Eranet record parsing accepts mixed-case IDs and TTLs" {
     try std.testing.expect(hostMatches("@", "@"));
     try std.testing.expect(hostMatches("", "@"));
     _ = parseJson;
+}
+
+test "Eranet TXT capability, TTL clamp and record matching" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 2147483647), txt_ops.cap.ttl_max);
+    try std.testing.expect(txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTxtTtl(1));
+    try std.testing.expectEqual(@as(u32, 60), effectiveTxtTtl(60));
+    try std.testing.expectEqual(@as(u32, 2147483647), effectiveTxtTtl(4294967295));
+
+    const record = Record{
+        .id = "42",
+        .host = "_acme-challenge",
+        .record_type = "TXT",
+        .value = "\"token\"",
+        .ttl = 600,
+    };
+    try std.testing.expect(isTxtMatch(record, "_acme-challenge", "token"));
+    try std.testing.expect(!isTxtMatch(record, "_acme-challenge", "other"));
+    var other_type = record;
+    other_type.record_type = "A";
+    try std.testing.expect(!isTxtMatch(other_type, "_acme-challenge", "token"));
+    var apex = record;
+    apex.host = "";
+    try std.testing.expect(isTxtMatch(apex, "@", "token"));
+    try std.testing.expect(!isTxtMatch(record, "www", "token"));
+}
+
+test "Eranet TXT requires an explicit zone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const entry = config.DnsEntry{
+        .credentials = try parseJson(
+            std.json.Value,
+            alloc,
+            "{\"access_instance_id\":\"id\",\"access_key_secret\":\"secret\"}",
+        ),
+    };
+    try std.testing.expectError(error.EranetZoneRequired, requiredZone(&entry, alloc));
 }

@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
 const http = @import("http.zig");
+const txt = @import("dns_txt.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
 
@@ -434,6 +435,217 @@ pub fn updateFamily(
 
     common.finalize(&outcome);
     return outcome;
+}
+
+const txt_min_ttl: u32 = 3600;
+const txt_max_ttl: u32 = 2592000;
+
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return default_ttl;
+    return @min(@max(ttl, txt_min_ttl), txt_max_ttl);
+}
+
+fn txtHostMatches(listed: []const u8, fqdn: []const u8, host: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, listed, ".");
+    if (std.ascii.eqlIgnoreCase(trimmed, fqdn)) return true;
+    if (host.len == 0) {
+        return trimmed.len == 0 or std.mem.eql(u8, trimmed, "@");
+    }
+    return std.ascii.eqlIgnoreCase(trimmed, host);
+}
+
+fn txtZoneFor(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+) ![]const u8 {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const zones = if (configured_zone == null) try loadZones(api, alloc) else &.{};
+    return selectZone(alloc, fqdn, configured_zone, zones);
+}
+
+fn collectTxtRecord(
+    alloc: Allocator,
+    records: *std.ArrayList(Record),
+    item: std.json.Value,
+    fqdn: []const u8,
+    desired_host: []const u8,
+) !void {
+    const obj = switch (item) {
+        .object => |map| map,
+        else => return,
+    };
+    const type_text = (try valueText(alloc, obj.get("type") orelse .null)) orelse "";
+    if (!std.ascii.eqlIgnoreCase(type_text, "TXT")) return;
+    const host_text = (try valueText(alloc, obj.get("host") orelse .null)) orelse "";
+    if (!txtHostMatches(host_text, fqdn, desired_host)) return;
+    const record_id = (try valueText(alloc, obj.get("record_id") orelse .null)) orelse "";
+    if (record_id.len == 0) return;
+    const value = (try valueText(alloc, obj.get("value") orelse .null)) orelse "";
+    const ttl_value = (try valueInt(alloc, obj.get("ttl") orelse .null)) orelse default_ttl;
+    const ttl: u32 = if (ttl_value > 0 and ttl_value <= std.math.maxInt(u32))
+        @intCast(ttl_value)
+    else
+        default_ttl;
+    try records.append(alloc, .{
+        .id = record_id,
+        .host = desired_host,
+        .record_type = "TXT",
+        .value = value,
+        .ttl = ttl,
+    });
+}
+
+fn listTxtRecords(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    fqdn: []const u8,
+    desired_host: []const u8,
+) !std.ArrayList(Record) {
+    const params = [_]common.Param{
+        .{ .key = "domain", .value = zone },
+    };
+    const reply = try api.query("dnsListRecords", &params);
+    var records: std.ArrayList(Record) = .empty;
+    switch (reply.resource_record) {
+        .array => |items| {
+            for (items.items) |item| {
+                try collectTxtRecord(alloc, &records, item, fqdn, desired_host);
+            }
+        },
+        .object => try collectTxtRecord(alloc, &records, reply.resource_record, fqdn, desired_host),
+        .null => {},
+        else => {},
+    }
+    return records;
+}
+
+fn deleteTxtRecord(
+    api: *Api,
+    zone: []const u8,
+    record_id: []const u8,
+) !void {
+    const params = [_]common.Param{
+        .{ .key = "domain", .value = zone },
+        .{ .key = "rrid", .value = record_id },
+    };
+    _ = try api.query("dnsDeleteRecord", &params);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(context.entry, context.client, context.allocator, context.logger);
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try txtZoneFor(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const desired_host = if (std.mem.eql(u8, host, "@")) "" else host;
+    const records = try listTxtRecords(
+        &api,
+        context.allocator,
+        zone,
+        fqdn,
+        desired_host,
+    );
+    for (records.items) |record| {
+        if (std.mem.eql(u8, txt.normalizeTxtContent(record.value), request.value)) {
+            return .unchanged;
+        }
+    }
+
+    try addRecord(
+        &api,
+        context.allocator,
+        zone,
+        desired_host,
+        "TXT",
+        request.value,
+        effectiveTxtTtl(request.ttl_seconds),
+        context.logger,
+    );
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(context.entry, context.client, context.allocator, context.logger);
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try txtZoneFor(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const desired_host = if (std.mem.eql(u8, host, "@")) "" else host;
+    const records = try listTxtRecords(
+        &api,
+        context.allocator,
+        zone,
+        fqdn,
+        desired_host,
+    );
+    var removed = false;
+    for (records.items) |record| {
+        if (!std.mem.eql(u8, txt.normalizeTxtContent(record.value), request.value)) continue;
+        try deleteTxtRecord(&api, zone, record.id);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("NameSilo: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "namesilo",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_min_ttl,
+        .ttl_max = txt_max_ttl,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
+test "NameSilo TXT capabilities and TTL clamp" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 3600), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 2592000), txt_ops.cap.ttl_max);
+    try std.testing.expect(!txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 3600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 3600), effectiveTxtTtl(60));
+    try std.testing.expectEqual(@as(u32, 7200), effectiveTxtTtl(7200));
+    try std.testing.expectEqual(@as(u32, 2592000), effectiveTxtTtl(99999999));
+}
+
+test "NameSilo TXT host matching accepts fqdn, relative and apex forms" {
+    try std.testing.expect(txtHostMatches(
+        "_acme-challenge.example.com.",
+        "_acme-challenge.example.com",
+        "_acme-challenge",
+    ));
+    try std.testing.expect(txtHostMatches(
+        "_acme-challenge",
+        "_acme-challenge.example.com",
+        "_acme-challenge",
+    ));
+    try std.testing.expect(txtHostMatches(
+        "_ACME-CHALLENGE.example.com",
+        "_acme-challenge.example.com",
+        "_acme-challenge",
+    ));
+    try std.testing.expect(txtHostMatches("example.com", "example.com", ""));
+    try std.testing.expect(txtHostMatches("@", "example.com", ""));
+    try std.testing.expect(txtHostMatches("", "example.com", ""));
+    try std.testing.expect(!txtHostMatches(
+        "www.example.com",
+        "_acme-challenge.example.com",
+        "_acme-challenge",
+    ));
 }
 
 test "NameSilo relative-host matching" {

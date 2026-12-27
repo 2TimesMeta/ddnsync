@@ -274,24 +274,36 @@ fn requestRaw(
     const header_bytes = try alloc.dupe(u8, response.head.bytes);
     errdefer alloc.free(header_bytes);
 
-    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try client.allocator.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try client.allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UnsupportedCompressionMethod,
-    };
-    defer if (response.head.content_encoding != .identity) client.allocator.free(decompress_buffer);
-
-    var transfer_buffer: [64]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    const bodyless = method == .HEAD or
+        response.head.status.class() == .informational or
+        response.head.status == .no_content or
+        response.head.status == .not_modified;
+    if (bodyless and method != .HEAD) {
+        // std.http only skips body draining for HEAD responses. Empty
+        // responses to other methods must close the connection so that
+        // Request.deinit does not wait for a body that will never arrive.
+        if (req.connection) |connection| connection.closing = true;
+    }
 
     var body: Io.Writer.Allocating = .init(alloc);
     defer body.deinit();
-    _ = reader.streamRemaining(&body.writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
-        else => |e| return e,
-    };
+    if (!bodyless) {
+        const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try client.allocator.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try client.allocator.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        defer if (response.head.content_encoding != .identity) client.allocator.free(decompress_buffer);
+
+        var transfer_buffer: [64]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        _ = reader.streamRemaining(&body.writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            else => |e| return e,
+        };
+    }
 
     const text = try alloc.dupe(u8, body.written());
     return .{

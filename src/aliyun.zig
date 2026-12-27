@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
@@ -11,6 +12,10 @@ const Logger = @import("logger.zig").Logger;
 const default_base = "https://alidns.aliyuncs.com";
 const api_version = "2015-01-09";
 const default_line = "default";
+const txt_default_ttl: u32 = 600;
+const txt_ttl_min: u32 = 1;
+const txt_ttl_max: u32 = 86400;
+const txt_value_max_len: usize = 512;
 
 const Param = struct {
     key: []const u8,
@@ -536,6 +541,174 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return txt_default_ttl;
+    return @min(@max(ttl, txt_ttl_min), txt_ttl_max);
+}
+
+fn txtRecordMatches(record: Record, host: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.RR, host)) return false;
+    if (!std.ascii.eqlIgnoreCase(record.Type, "TXT")) return false;
+    if (!std.mem.eql(u8, record.Line, default_line)) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.Value), value);
+}
+
+fn findTxtZone(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+) ![]const u8 {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    var zones: []const []const u8 = &.{};
+    if (configured_zone == null) {
+        zones = try loadDomains(api, alloc);
+    }
+    return pickZone(alloc, fqdn, configured_zone, zones);
+}
+
+/// List TXT records for one host on the default line. Records on other lines
+/// are excluded both by the query and by the client-side filter, so a cleanup
+/// can never delete them.
+fn listTxtRecords(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    host: []const u8,
+) ![]Record {
+    var records: std.ArrayList(Record) = .empty;
+    var page: u64 = 1;
+    var pages: usize = 0;
+    while (pages < 1000) : (pages += 1) {
+        const page_text = try std.fmt.allocPrint(alloc, "{d}", .{page});
+        const params = [_]Param{
+            .{ .key = "DomainName", .value = zone },
+            .{ .key = "RRKeyWord", .value = host },
+            .{ .key = "TypeKeyWord", .value = "TXT" },
+            .{ .key = "Line", .value = default_line },
+            .{ .key = "PageNumber", .value = page_text },
+            .{ .key = "PageSize", .value = "500" },
+        };
+        const response = try api.send("DescribeDomainRecords", &params);
+        const parsed = parseJson(RecordListResponse, alloc, response.body) catch |err| {
+            if (api.logger) |log| {
+                log.err("Alibaba Cloud DNS HTTP {d} while DescribeDomainRecords", .{response.status});
+            }
+            return err;
+        };
+        try checkParsed(api, response.status, "DescribeDomainRecords", parsed);
+        for (parsed.DomainRecords.Record) |record| {
+            if (!std.ascii.eqlIgnoreCase(record.RR, host)) continue;
+            if (!std.ascii.eqlIgnoreCase(record.Type, "TXT")) continue;
+            if (!std.mem.eql(u8, record.Line, default_line)) continue;
+            try records.append(alloc, record);
+        }
+        const count = parsed.DomainRecords.Record.len;
+        if (count == 0) break;
+        if (parsed.TotalCount > 0 and page * 500 >= parsed.TotalCount) break;
+        if (count < 500) break;
+        page += 1;
+    }
+    return records.toOwnedSlice(alloc);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    if (request.value.len > txt_value_max_len) return error.AliyunTxtValueTooLong;
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        context.allocator,
+        context.io,
+        context.now,
+        context.logger,
+    );
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try findTxtZone(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try listTxtRecords(&api, context.allocator, zone, host);
+    for (records) |record| {
+        if (txtRecordMatches(record, host, request.value)) return .unchanged;
+    }
+
+    var fields: std.ArrayList(Param) = .empty;
+    try fields.append(context.allocator, .{ .key = "DomainName", .value = zone });
+    try fields.append(context.allocator, .{ .key = "RR", .value = host });
+    try fields.append(context.allocator, .{ .key = "Type", .value = "TXT" });
+    try fields.append(context.allocator, .{ .key = "Value", .value = request.value });
+    try fields.append(context.allocator, .{ .key = "Line", .value = default_line });
+    try fields.append(context.allocator, .{
+        .key = "TTL",
+        .value = try std.fmt.allocPrint(
+            context.allocator,
+            "{d}",
+            .{effectiveTxtTtl(request.ttl_seconds)},
+        ),
+    });
+    const response = try api.send("AddDomainRecord", fields.items);
+    const created = parseJson(WriteResponse, context.allocator, response.body) catch |err| {
+        if (context.logger) |log| {
+            log.err("Alibaba Cloud DNS HTTP {d} while AddDomainRecord", .{response.status});
+        }
+        return err;
+    };
+    try checkParsed(&api, response.status, "AddDomainRecord", created);
+    if (context.logger) |log| {
+        log.info("Alibaba Cloud DNS: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        context.allocator,
+        context.io,
+        context.now,
+        context.logger,
+    );
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try findTxtZone(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try listTxtRecords(&api, context.allocator, zone, host);
+    var removed = false;
+    for (records) |record| {
+        if (!txtRecordMatches(record, host, request.value)) continue;
+        const params = [_]Param{
+            .{ .key = "RecordId", .value = record.RecordId },
+        };
+        const response = try api.send("DeleteDomainRecord", &params);
+        const deleted = parseJson(WriteResponse, context.allocator, response.body) catch |err| {
+            if (context.logger) |log| {
+                log.err("Alibaba Cloud DNS HTTP {d} while DeleteDomainRecord", .{response.status});
+            }
+            return err;
+        };
+        try checkParsed(&api, response.status, "DeleteDomainRecord", deleted);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Alibaba Cloud DNS: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "aliyun",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_ttl_min,
+        .ttl_max = txt_ttl_max,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "ACS3 matches the official generic vector" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -599,4 +772,30 @@ test "Alidns query-only ACS3 vector" {
         "ACS3-HMAC-SHA256 Credential=testid,SignedHeaders=host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version,Signature=1dadf44b2ab9e44efaf6a14720d6bf8f99ee92d8e516bde26493c666ad5ae803",
         auth,
     );
+}
+
+test "aliyun TXT capabilities and TTL fallback" {
+    try std.testing.expectEqualStrings("aliyun", txt_ops.provider);
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 86400), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTxtTtl(1));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(200000));
+}
+
+test "aliyun TXT parsing matches only the exact default-line value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const body =
+        \\{"TotalCount":3,"DomainRecords":{"Record":[{"RecordId":"1","RR":"_acme-challenge","Type":"TXT","Value":"\"token-a\"","TTL":600,"Line":"default"},{"RecordId":"2","RR":"_acme-challenge","Type":"TXT","Value":"token-a","TTL":600,"Line":"telecom"},{"RecordId":"3","RR":"_acme-challenge","Type":"TXT","Value":"token-b","TTL":600,"Line":"default"}]}}
+    ;
+    const list = try parseJson(RecordListResponse, alloc, body);
+    try std.testing.expect(txtRecordMatches(list.DomainRecords.Record[0], "_acme-challenge", "token-a"));
+    try std.testing.expect(!txtRecordMatches(list.DomainRecords.Record[1], "_acme-challenge", "token-a"));
+    try std.testing.expect(!txtRecordMatches(list.DomainRecords.Record[2], "_acme-challenge", "token-a"));
+    try std.testing.expect(txtRecordMatches(list.DomainRecords.Record[2], "_acme-challenge", "token-b"));
 }

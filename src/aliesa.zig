@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
@@ -12,6 +13,8 @@ const default_base = "https://esa.cn-hangzhou.aliyuncs.com";
 const api_version = "2024-09-10";
 const default_ttl: u32 = 600;
 const api_record_type = "A/AAAA";
+const txt_record_type = "TXT";
+const txt_max_ttl: u32 = 86400;
 const page_size: u64 = 500;
 
 const Header = struct {
@@ -628,6 +631,208 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return default_ttl;
+    if (ttl == 1) return 1;
+    if (ttl < 30) return 30;
+    return @min(ttl, txt_max_ttl);
+}
+
+fn txtCreateParams(
+    site_id_text: []const u8,
+    fqdn: []const u8,
+    data: []const u8,
+    ttl_text: []const u8,
+) [6]common.Param {
+    return .{
+        .{ .key = "SiteId", .value = site_id_text },
+        .{ .key = "RecordName", .value = fqdn },
+        .{ .key = "Type", .value = txt_record_type },
+        .{ .key = "Ttl", .value = ttl_text },
+        .{ .key = "Proxied", .value = "false" },
+        .{ .key = "Data", .value = data },
+    };
+}
+
+fn deleteRecordParams(record_id_text: []const u8) [1]common.Param {
+    return .{
+        .{ .key = "RecordId", .value = record_id_text },
+    };
+}
+
+const TxtData = struct {
+    Value: []const u8,
+};
+
+fn txtDataJson(alloc: Allocator, value: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, TxtData{ .Value = value }, .{});
+}
+
+fn txtRecordMatches(record: Record, fqdn: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.RecordType, txt_record_type)) return false;
+    if (!std.ascii.eqlIgnoreCase(record.RecordName, fqdn)) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.Data.Value), value);
+}
+
+fn requireTxtSite(site: Site, logger: ?*Logger) !void {
+    if (!std.ascii.eqlIgnoreCase(site.AccessType, "NS")) {
+        if (logger) |log| {
+            log.err("ESA: site {s} access type is {s}, not NS", .{ site.SiteName, site.AccessType });
+        }
+        return error.AliesaCnameSiteUnsupported;
+    }
+    if (!std.ascii.eqlIgnoreCase(site.Status, "active")) {
+        if (logger) |log| {
+            log.err("ESA: site {s} status is {s}, not active", .{ site.SiteName, site.Status });
+        }
+        return error.AliesaSiteInactive;
+    }
+    if (site.SiteId == 0) return error.AliesaUnexpectedResponse;
+}
+
+fn selectTxtSite(
+    alloc: Allocator,
+    fqdn: []const u8,
+    configured_zone: ?[]const u8,
+    sites: []const Site,
+    logger: ?*Logger,
+) !SiteRef {
+    const selected = try selectSite(alloc, fqdn, configured_zone, sites, logger);
+    for (sites) |site| {
+        if (site.SiteId != selected.id) continue;
+        try requireTxtSite(site, logger);
+        return selected;
+    }
+    return error.AliesaSiteNotFound;
+}
+
+fn listTxtRecords(
+    api: *Api,
+    alloc: Allocator,
+    site_id: i64,
+    fqdn: []const u8,
+) ![]const Record {
+    var records: std.ArrayList(Record) = .empty;
+    var page: u64 = 1;
+    var collected: u64 = 0;
+    while (page <= 1000) : (page += 1) {
+        const site_text = try std.fmt.allocPrint(alloc, "{d}", .{site_id});
+        const page_text = try std.fmt.allocPrint(alloc, "{d}", .{page});
+        const size_text = try std.fmt.allocPrint(alloc, "{d}", .{page_size});
+        const params = [_]common.Param{
+            .{ .key = "SiteId", .value = site_text },
+            .{ .key = "RecordName", .value = fqdn },
+            .{ .key = "RecordMatchType", .value = "exact" },
+            .{ .key = "Type", .value = txt_record_type },
+            .{ .key = "PageNumber", .value = page_text },
+            .{ .key = "PageSize", .value = size_text },
+        };
+        const response = try api.call(alloc, "ListRecords", &params, .GET, RecordsResponse);
+        for (response.Records) |record| {
+            if (!std.ascii.eqlIgnoreCase(record.RecordName, fqdn)) continue;
+            if (!std.ascii.eqlIgnoreCase(record.RecordType, txt_record_type)) continue;
+            try records.append(alloc, record);
+        }
+        const count = response.Records.len;
+        collected += count;
+        if (count == 0) break;
+        if (response.TotalCount > 0 and collected >= response.TotalCount) break;
+        if (count < page_size) break;
+    }
+    return records.toOwnedSlice(alloc);
+}
+
+fn createTxtRecord(
+    api: *Api,
+    alloc: Allocator,
+    site_id: i64,
+    fqdn: []const u8,
+    value: []const u8,
+    ttl: u32,
+) !void {
+    const site_text = try std.fmt.allocPrint(alloc, "{d}", .{site_id});
+    const ttl_text = try std.fmt.allocPrint(alloc, "{d}", .{ttl});
+    const data = try txtDataJson(alloc, value);
+    const params = txtCreateParams(site_text, fqdn, data, ttl_text);
+    _ = try api.call(alloc, "CreateRecord", &params, .POST, CreateResponse);
+}
+
+fn deleteTxtRecord(api: *Api, alloc: Allocator, record_id: i64) !void {
+    const id_text = try std.fmt.allocPrint(alloc, "{d}", .{record_id});
+    const params = deleteRecordParams(id_text);
+    _ = try api.call(alloc, "DeleteRecord", &params, .POST, UpdateResponse);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+
+    var api = try Api.init(context.entry, context.client, alloc, context.io, context.now, context.logger);
+    const sites = try listSites(&api, alloc);
+    const site = try selectTxtSite(alloc, fqdn, configured_zone, sites, context.logger);
+    const records = try listTxtRecords(&api, alloc, site.id, fqdn);
+    for (records) |record| {
+        if (txtRecordMatches(record, fqdn, request.value)) return .unchanged;
+    }
+
+    try createTxtRecord(
+        &api,
+        alloc,
+        site.id,
+        fqdn,
+        request.value,
+        effectiveTxtTtl(request.ttl_seconds),
+    );
+    if (context.logger) |log| {
+        log.info("ESA: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+
+    var api = try Api.init(context.entry, context.client, alloc, context.io, context.now, context.logger);
+    const sites = try listSites(&api, alloc);
+    const site = try selectTxtSite(alloc, fqdn, configured_zone, sites, context.logger);
+    const records = try listTxtRecords(&api, alloc, site.id, fqdn);
+    var removed = false;
+    for (records) |record| {
+        if (!txtRecordMatches(record, fqdn, request.value)) continue;
+        try deleteTxtRecord(&api, alloc, record.RecordId);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("ESA: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "aliesa",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = 1,
+        .ttl_max = txt_max_ttl,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "ESA merge preserves the other address family" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -661,4 +866,147 @@ test "ESA endpoint resolution" {
         "http://127.0.0.1:9000",
         try resolveEndpoint(alloc, "http://127.0.0.1:9000"),
     );
+}
+
+test "ESA TXT capabilities, TTL clamp and record matching" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expect(!txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 86400), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTxtTtl(1));
+    try std.testing.expectEqual(@as(u32, 30), effectiveTxtTtl(2));
+    try std.testing.expectEqual(@as(u32, 30), effectiveTxtTtl(30));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(86400));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(100000));
+
+    const records = [_]Record{
+        .{
+            .RecordId = 1,
+            .RecordName = "_acme-challenge.example.com",
+            .RecordType = "TXT",
+            .Data = .{ .Value = "other-token" },
+        },
+        .{
+            .RecordId = 2,
+            .RecordName = "_ACME-challenge.example.com",
+            .RecordType = "txt",
+            .Data = .{ .Value = "\"token\"" },
+        },
+        .{
+            .RecordId = 3,
+            .RecordName = "www.example.com",
+            .RecordType = "TXT",
+            .Data = .{ .Value = "token" },
+        },
+        .{
+            .RecordId = 4,
+            .RecordName = "_acme-challenge.example.com",
+            .RecordType = "A/AAAA",
+            .Data = .{ .Value = "token" },
+        },
+    };
+    try std.testing.expect(!txtRecordMatches(
+        records[0],
+        "_acme-challenge.example.com",
+        "token",
+    ));
+    try std.testing.expect(txtRecordMatches(
+        records[1],
+        "_acme-challenge.example.com",
+        "token",
+    ));
+    try std.testing.expect(!txtRecordMatches(
+        records[2],
+        "_acme-challenge.example.com",
+        "token",
+    ));
+    try std.testing.expect(!txtRecordMatches(
+        records[3],
+        "_acme-challenge.example.com",
+        "token",
+    ));
+}
+
+test "ESA TXT request parameter construction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const data = try txtDataJson(alloc, "token\"with\\escapes");
+    try std.testing.expectEqualStrings(
+        "{\"Value\":\"token\\\"with\\\\escapes\"}",
+        data,
+    );
+
+    const create = txtCreateParams(
+        "1234567890123",
+        "_acme-challenge.example.com",
+        data,
+        "600",
+    );
+    try std.testing.expectEqualStrings("SiteId", create[0].key);
+    try std.testing.expectEqualStrings("1234567890123", create[0].value);
+    try std.testing.expectEqualStrings("RecordName", create[1].key);
+    try std.testing.expectEqualStrings("_acme-challenge.example.com", create[1].value);
+    try std.testing.expectEqualStrings("Type", create[2].key);
+    try std.testing.expectEqualStrings("TXT", create[2].value);
+    try std.testing.expectEqualStrings("Ttl", create[3].key);
+    try std.testing.expectEqualStrings("600", create[3].value);
+    try std.testing.expectEqualStrings("Proxied", create[4].key);
+    try std.testing.expectEqualStrings("false", create[4].value);
+    try std.testing.expectEqualStrings("Data", create[5].key);
+    try std.testing.expectEqualStrings(data, create[5].value);
+
+    const del = deleteRecordParams("1234567890123");
+    try std.testing.expectEqualStrings("RecordId", del[0].key);
+    try std.testing.expectEqualStrings("1234567890123", del[0].value);
+}
+
+test "ESA TXT sites must be active NS sites" {
+    try std.testing.expectError(
+        error.AliesaCnameSiteUnsupported,
+        requireTxtSite(.{
+            .SiteId = 1,
+            .SiteName = "example.com",
+            .AccessType = "CNAME",
+            .Status = "active",
+        }, null),
+    );
+    try std.testing.expectError(
+        error.AliesaSiteInactive,
+        requireTxtSite(.{
+            .SiteId = 1,
+            .SiteName = "example.com",
+            .AccessType = "NS",
+            .Status = "",
+        }, null),
+    );
+    try std.testing.expectError(
+        error.AliesaSiteInactive,
+        requireTxtSite(.{
+            .SiteId = 1,
+            .SiteName = "example.com",
+            .AccessType = "NS",
+            .Status = "pending",
+        }, null),
+    );
+    try std.testing.expectError(
+        error.AliesaUnexpectedResponse,
+        requireTxtSite(.{
+            .SiteId = 0,
+            .SiteName = "example.com",
+            .AccessType = "NS",
+            .Status = "active",
+        }, null),
+    );
+    try requireTxtSite(.{
+        .SiteId = 1,
+        .SiteName = "example.com",
+        .AccessType = "NS",
+        .Status = "active",
+    }, null);
 }

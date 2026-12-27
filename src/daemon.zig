@@ -10,18 +10,37 @@ const detect = @import("detect.zig");
 const http = @import("http.zig");
 const providers = @import("providers.zig");
 const webhook = @import("webhook.zig");
+const cert_worker = @import("cert_worker.zig");
 const version = @import("version.zig").version;
 
 const Result = enum { unknown, success, unchanged, failed };
 
+/// Longest textual address returned by detection: IPv4 literals are at most
+/// 15 bytes, and the longest IPv4-embedded IPv6 form is 45 bytes.
+const max_ip_text_len = 45;
+
 const FamilyRuntime = struct {
-    last_ip: []const u8 = "",
+    last_ip_buf: [max_ip_text_len]u8 = @splat(0),
+    last_ip_len: usize = 0,
     checks_since_verify: u32 = 0,
     detect_failures: u32 = 0,
     result: Result = .unknown,
     message: []const u8 = "",
     updated_at: i64 = 0,
     checked_at: i64 = 0,
+
+    fn lastIp(self: *const FamilyRuntime) []const u8 {
+        return self.last_ip_buf[0..self.last_ip_len];
+    }
+
+    /// Store the address in runtime-owned storage. On an overlong input the
+    /// previous value is kept and false is returned.
+    fn rememberIp(self: *FamilyRuntime, ip: []const u8) bool {
+        if (ip.len > self.last_ip_buf.len) return false;
+        @memcpy(self.last_ip_buf[0..ip.len], ip);
+        self.last_ip_len = ip.len;
+        return true;
+    }
 };
 
 const EntryRuntime = struct {
@@ -68,6 +87,20 @@ pub fn run(
     const control_thread = try control.start();
     control_thread.detach();
 
+    var cert_recheck = std.atomic.Value(bool).init(false);
+    const cert_thread = std.Thread.spawn(.{}, cert_worker.run, .{
+        io,
+        gpa,
+        config_path,
+        runtime_dir,
+        &logger,
+        &cert_recheck,
+    }) catch |err| blk: {
+        logger.warn("Failed to start certificate worker: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    if (cert_thread) |thread| thread.detach();
+
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
 
     logger.info("DDNSync v{s} started (config {s})", .{ version, config_path });
@@ -92,6 +125,7 @@ pub fn run(
                     writeState(io, gpa, state_path, started_at, current_cfg, rt) catch |err| {
                         logger.warn("Failed to write state after reload: {s}", .{@errorName(err)});
                     };
+                    cert_recheck.store(true, .seq_cst);
                 } else |err| {
                     logger.err("Failed to initialize runtime after reload: {s}", .{@errorName(err)});
                     new_arena.deinit();
@@ -109,7 +143,7 @@ pub fn run(
         }
 
         if (countdown == 0) {
-            runCycle(io, gpa, arena.allocator(), &client, &current_cfg, rt, &logger) catch |err| {
+            runCycle(io, gpa, &client, &current_cfg, rt, &logger) catch |err| {
                 logger.err("Check cycle failed: {s}", .{@errorName(err)});
             };
             writeState(io, gpa, state_path, started_at, current_cfg, rt) catch |err| {
@@ -142,7 +176,6 @@ fn initRuntime(alloc: Allocator, count: usize) ![]EntryRuntime {
 fn runCycle(
     io: Io,
     gpa: Allocator,
-    daemon_alloc: Allocator,
     client: *std.http.Client,
     cfg: *const config.Config,
     rt: []EntryRuntime,
@@ -162,7 +195,6 @@ fn runCycle(
 
         const v4 = try processFamily(
             io,
-            daemon_alloc,
             cycle_alloc,
             client,
             &entry,
@@ -178,7 +210,6 @@ fn runCycle(
 
         const v6 = try processFamily(
             io,
-            daemon_alloc,
             cycle_alloc,
             client,
             &entry,
@@ -208,7 +239,6 @@ fn runCycle(
 
 fn processFamily(
     io: Io,
-    daemon_alloc: Allocator,
     cycle_alloc: Allocator,
     client: *std.http.Client,
     entry: *const config.DnsEntry,
@@ -233,14 +263,14 @@ fn processFamily(
             record_type,
             @errorName(err),
         });
-        return .{ .ip = fam_rt.last_ip, .status = .failed };
+        return .{ .ip = fam_rt.lastIp(), .status = .failed };
     };
     fam_rt.checked_at = now;
 
     const had_detection_failure = fam_rt.detect_failures > 0;
     fam_rt.detect_failures = 0;
 
-    const ip_changed = fam_rt.last_ip.len == 0 or !std.mem.eql(u8, fam_rt.last_ip, detected);
+    const ip_changed = fam_rt.lastIp().len == 0 or !std.mem.eql(u8, fam_rt.lastIp(), detected);
     const verify_due = fam_rt.checks_since_verify + 1 >= cache_times;
     if (!ip_changed and !verify_due) {
         fam_rt.checks_since_verify += 1;
@@ -275,8 +305,18 @@ fn processFamily(
 
     switch (outcome.kind) {
         .success, .unchanged => {
-            if (!std.mem.eql(u8, fam_rt.last_ip, detected)) {
-                fam_rt.last_ip = try daemon_alloc.dupe(u8, detected);
+            if (!std.mem.eql(u8, fam_rt.lastIp(), detected)) {
+                if (!fam_rt.rememberIp(detected)) {
+                    fam_rt.result = .failed;
+                    fam_rt.message = "IpTextTooLong";
+                    fam_rt.updated_at = now;
+                    logger.warn("Detected IP text too long for {s} ({s}): {d} bytes", .{
+                        entryLabel(entry),
+                        record_type,
+                        detected.len,
+                    });
+                    return .{ .ip = detected, .status = .failed };
+                }
             }
             fam_rt.checks_since_verify = 0;
             fam_rt.result = if (outcome.kind == .success) .success else .unchanged;
@@ -316,9 +356,9 @@ fn resultText(result: Result) []const u8 {
     };
 }
 
-fn familyState(rt: FamilyRuntime) state.FamilyState {
+fn familyState(rt: *const FamilyRuntime) state.FamilyState {
     return .{
-        .ip = rt.last_ip,
+        .ip = rt.lastIp(),
         .result = resultText(rt.result),
         .message = rt.message,
         .updated_at = rt.updated_at,
@@ -346,8 +386,8 @@ fn writeState(
             .enabled = entry.enabled,
             .name = entry.name,
             .provider = entry.provider,
-            .ipv4 = familyState(rt[index].v4),
-            .ipv6 = familyState(rt[index].v6),
+            .ipv4 = familyState(&rt[index].v4),
+            .ipv6 = familyState(&rt[index].v6),
         });
     }
 
@@ -362,4 +402,23 @@ fn writeState(
 
     const bytes = try std.json.Stringify.valueAlloc(alloc, snapshot, .{});
     try util.writeFileAtomic(io, path, bytes, util.config_mode);
+}
+
+test "family runtime stores last ip inline and guards overlong input" {
+    var runtime: FamilyRuntime = .{};
+    try std.testing.expectEqualStrings("", runtime.lastIp());
+    try std.testing.expect(runtime.rememberIp("203.0.113.7"));
+    try std.testing.expectEqualStrings("203.0.113.7", runtime.lastIp());
+
+    const longest_ipv6 = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255";
+    try std.testing.expectEqual(max_ip_text_len, longest_ipv6.len);
+    try std.testing.expect(runtime.rememberIp(longest_ipv6));
+    try std.testing.expectEqualStrings(longest_ipv6, runtime.lastIp());
+
+    const overlong = longest_ipv6 ++ "0";
+    try std.testing.expect(!runtime.rememberIp(overlong));
+    try std.testing.expectEqualStrings(longest_ipv6, runtime.lastIp());
+
+    const snapshot = familyState(&runtime);
+    try std.testing.expectEqualStrings(longest_ipv6, snapshot.ip);
 }

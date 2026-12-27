@@ -348,7 +348,7 @@ const ns1 = ProviderMeta{
 const dynadot = ProviderMeta{
     .name = "dynadot",
     .title = "Dynadot",
-    .help = "使用 Dynadot DNS 设置中的动态 DNS 密码；密码按根域生成，需同时填写根域名。请先为域名启用 Dynadot DNS 和 Dynamic DNS。",
+    .help = "动态 DNS 密码用于更新 A/AAAA 记录；DNS-01 TXT 自动验证使用 Dynadot 旧版 Domain API 的 API Key。两种模式使用不同凭据，可只填其中一种；旧 API 已标记为计划退役。",
     .ttl_min = 300,
     .ttl_max = 28800,
     .ttl_help = "0 表示 300 秒；支持 300/600/1800/3600/7200/14400/28800，其他值会向下取最近档位。",
@@ -357,14 +357,19 @@ const dynadot = ProviderMeta{
             .key = "ddns_password",
             .label = "DDNS 密码",
             .secret = true,
-            .required = true,
-            .help = "Dynadot DNS 页面 Dynamic DNS 区域生成的密码，不是账号密码或 API Key",
+            .help = "Dynadot DNS 页面 Dynamic DNS 区域生成的密码，不是账号密码或 API Key；仅申请证书时可以留空",
+        },
+        .{
+            .key = "api_key",
+            .label = "API Key（旧 Domain API）",
+            .secret = true,
+            .help = "Dynadot 账号 API 页面生成的 API Key；与动态 DNS 密码不同。仅申请证书时可只填此字段和根域名",
         },
         .{
             .key = "zone",
             .label = "根域名",
             .required = true,
-            .help = "例如 example.com；动态 DNS 密码与根域绑定，无法自动探测",
+            .help = "例如 example.com；动态 DNS 模式需要，TXT 自动验证也用它来定位 DNS 设置",
         },
     },
 };
@@ -430,7 +435,7 @@ const eranet = ProviderMeta{
 const namecheap = ProviderMeta{
     .name = "namecheap",
     .title = "Namecheap",
-    .help = "使用 Namecheap Advanced DNS 中每个域名的 Dynamic DNS 密码；仅支持 IPv4 A 记录，需先把目标记录设为 A + Dynamic DNS Record。API Key 模式要求固定 IP 白名单，不适合动态 IP。",
+    .help = "Dynamic DNS 密码用于更新 IPv4 A 记录；Namecheap API 用于 DNS-01 TXT 自动验证。API 模式需启用 API 访问、把当前公网 IPv4 加入白名单，且域名使用 Namecheap BasicDNS。可同时填写两种模式；仅申请证书时可只填 API 凭据。",
     .supports_ttl = false,
     .supports_ipv6 = false,
     .ttl_min = 0,
@@ -441,14 +446,43 @@ const namecheap = ProviderMeta{
             .key = "ddns_password",
             .label = "DDNS 密码",
             .secret = true,
-            .required = true,
-            .help = "Advanced DNS 页 Dynamic DNS 区域生成的密码，不是账号密码或 API Key",
+            .help = "Advanced DNS 页 Dynamic DNS 区域生成的密码，不是账号密码或 API Key；仅申请证书时可以留空",
         },
         .{
             .key = "zone",
             .label = "根域名",
-            .required = true,
-            .help = "例如 example.com；大小写需与 Namecheap 面板中的域名一致",
+            .help = "例如 example.com；Dynamic DNS 模式需要。API 模式用于拆分 SLD/TLD，也可改用 sld 和 tld",
+        },
+        .{
+            .key = "api_user",
+            .label = "API 用户名",
+            .help = "Namecheap API 的 ApiUser，通常与账号用户名相同",
+        },
+        .{
+            .key = "api_key",
+            .label = "API Key",
+            .secret = true,
+            .help = "Profile > Tools > API Access 生成的 API Key；不是 DDNS 密码或登录密码",
+        },
+        .{
+            .key = "user_name",
+            .label = "API 账号用户名",
+            .help = "Namecheap 账号登录用户名，即 API 参数 UserName",
+        },
+        .{
+            .key = "client_ip",
+            .label = "白名单 IPv4",
+            .help = "已在 Namecheap API Access 白名单中的当前公网 IPv4，例如 203.0.113.7",
+        },
+        .{
+            .key = "sld",
+            .label = "SLD（可选）",
+            .help = "域名二级名，例如 example.co.uk 的 example；与 tld 一起指定可避免多级后缀拆分错误",
+        },
+        .{
+            .key = "tld",
+            .label = "TLD（可选）",
+            .help = "域名后缀，例如 com 或 co.uk；与 sld 一起指定可避免多级后缀拆分错误",
         },
     },
 };
@@ -805,7 +839,9 @@ pub fn validateCredentials(provider_name: []const u8, creds: std.json.ObjectMap)
             return error.NS1CredentialsRequired;
         }
     } else if (std.mem.eql(u8, provider_name, "dynadot")) {
-        if (credentialString(&creds, "ddns_password") == null) {
+        if (credentialString(&creds, "ddns_password") == null and
+            credentialString(&creds, "api_key") == null)
+        {
             return error.DynadotCredentialsRequired;
         }
         if (credentialString(&creds, "zone") == null) {
@@ -825,10 +861,24 @@ pub fn validateCredentials(provider_name: []const u8, creds: std.json.ObjectMap)
             return error.EranetZoneRequired;
         }
     } else if (std.mem.eql(u8, provider_name, "namecheap")) {
-        if (credentialString(&creds, "ddns_password") == null) {
+        const ddns_password = credentialString(&creds, "ddns_password");
+        const zone = credentialString(&creds, "zone");
+        const sld = credentialString(&creds, "sld");
+        const tld = credentialString(&creds, "tld");
+        const api_fields_present = credentialString(&creds, "api_user") != null or
+            credentialString(&creds, "api_key") != null or
+            credentialString(&creds, "user_name") != null or
+            credentialString(&creds, "client_ip") != null;
+        const api_complete = credentialString(&creds, "api_user") != null and
+            credentialString(&creds, "api_key") != null and
+            credentialString(&creds, "user_name") != null and
+            credentialString(&creds, "client_ip") != null;
+        if (api_fields_present) {
+            if (!api_complete) return error.NamecheapApiCredentialsRequired;
+            if (zone == null and (sld == null or tld == null)) return error.NamecheapZoneRequired;
+        } else if (ddns_password == null) {
             return error.NamecheapCredentialsRequired;
-        }
-        if (credentialString(&creds, "zone") == null) {
+        } else if (zone == null) {
             return error.NamecheapZoneRequired;
         }
     } else if (std.mem.eql(u8, provider_name, "dnsla")) {
@@ -885,6 +935,47 @@ pub fn validateCredentials(provider_name: []const u8, creds: std.json.ObjectMap)
                 return error.CallbackInvalidMethod;
             }
         }
+    }
+}
+
+/// Validate the additional credential requirements of certificate tasks. Most
+/// providers reuse their normal DDNS credentials for TXT records; Namecheap
+/// and Dynadot have a separate API credential mode.
+pub fn validateTxtCredentials(provider_name: []const u8, creds: std.json.ObjectMap) !void {
+    if (std.mem.eql(u8, provider_name, "namecheap")) {
+        if (credentialString(&creds, "api_user") == null or
+            credentialString(&creds, "api_key") == null or
+            credentialString(&creds, "user_name") == null or
+            credentialString(&creds, "client_ip") == null)
+        {
+            return error.NamecheapApiCredentialsRequired;
+        }
+        if (credentialString(&creds, "zone") == null and
+            (credentialString(&creds, "sld") == null or credentialString(&creds, "tld") == null))
+        {
+            return error.NamecheapZoneRequired;
+        }
+    } else if (std.mem.eql(u8, provider_name, "dynadot")) {
+        if (credentialString(&creds, "api_key") == null) {
+            return error.DynadotApiKeyRequired;
+        }
+        if (credentialString(&creds, "zone") == null) {
+            return error.DynadotZoneRequired;
+        }
+    }
+}
+
+/// Additional credential requirements for traditional DDNS updates. Providers
+/// that also support certificate TXT management may use a different mode for
+/// ACME, so the normal credentials must still be present when an entry has an
+/// enabled IP family.
+pub fn validateDdnsCredentials(provider_name: []const u8, creds: std.json.ObjectMap) !void {
+    if (std.mem.eql(u8, provider_name, "namecheap")) {
+        if (credentialString(&creds, "ddns_password") == null) return error.NamecheapCredentialsRequired;
+        if (credentialString(&creds, "zone") == null) return error.NamecheapZoneRequired;
+    } else if (std.mem.eql(u8, provider_name, "dynadot")) {
+        if (credentialString(&creds, "ddns_password") == null) return error.DynadotCredentialsRequired;
+        if (credentialString(&creds, "zone") == null) return error.DynadotZoneRequired;
     }
 }
 

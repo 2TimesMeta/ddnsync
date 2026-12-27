@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
@@ -12,6 +13,9 @@ const content_type = "application/x-www-form-urlencoded";
 const default_line_id = "0";
 const page_size = 100;
 const zone_page_size = 3000;
+const txt_default_ttl: u32 = 600;
+const txt_ttl_min: u32 = 1;
+const txt_ttl_max: u32 = 604800;
 
 const Field = struct {
     key: []const u8,
@@ -530,6 +534,113 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return txt_default_ttl;
+    return @min(@max(ttl, txt_ttl_min), txt_ttl_max);
+}
+
+fn txtRecordsContain(records: []const Existing, value: []const u8) bool {
+    for (records) |record| {
+        if (std.mem.eql(u8, txt.normalizeTxtContent(record.value), value)) return true;
+    }
+    return false;
+}
+
+fn findTxtZone(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+) ![]const u8 {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    var zones: []const []const u8 = &.{};
+    if (configured_zone == null) {
+        zones = try loadZones(api, alloc);
+    }
+    return pickZone(alloc, fqdn, configured_zone, zones);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        context.allocator,
+        context.logger,
+    );
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try findTxtZone(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try listDefaultRecords(&api, context.allocator, zone, host, "TXT");
+    if (txtRecordsContain(records.items, request.value)) return .unchanged;
+
+    try createRecord(
+        &api,
+        context.allocator,
+        zone,
+        host,
+        "TXT",
+        request.value,
+        effectiveTxtTtl(request.ttl_seconds),
+        context.logger,
+    );
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        context.allocator,
+        context.logger,
+    );
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try findTxtZone(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try listDefaultRecords(&api, context.allocator, zone, host, "TXT");
+    var removed = false;
+    for (records.items) |record| {
+        if (!std.mem.eql(u8, txt.normalizeTxtContent(record.value), request.value)) continue;
+        const fields = [_]Field{
+            .{ .key = "domain", .value = zone },
+            .{ .key = "record_id", .value = record.id },
+        };
+        const response = try api.send("Record.Remove", &fields);
+        if (response.status < 200 or response.status >= 300) {
+            if (context.logger) |log| {
+                log.err("DNSPod HTTP {d} while Record.Remove", .{response.status});
+            }
+            return error.DNSPodHttpError;
+        }
+        const parsed = try parseJson(context.allocator, response.body);
+        const root = switch (parsed) {
+            .object => |map| map,
+            else => return error.DNSPodBadResponse,
+        };
+        _ = try checkStatus(context.allocator, &root, "Record.Remove", context.logger, false);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("DNSPod: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "dnspod",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_ttl_min,
+        .ttl_max = txt_ttl_max,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "form encoding handles login token and line id" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -548,4 +659,66 @@ test "form encoding handles login token and line id" {
     _ = Existing;
     _ = loadZones;
     _ = updateFamily;
+}
+
+test "dnspod TXT capabilities and TTL fallback" {
+    try std.testing.expectEqualStrings("dnspod", txt_ops.provider);
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 604800), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTxtTtl(1));
+    try std.testing.expectEqual(@as(u32, 604800), effectiveTxtTtl(1000000));
+}
+
+test "dnspod TXT matching ignores wrapping quotes and rejects other values" {
+    const records = [_]Existing{
+        .{
+            .id = "1",
+            .value = "\"token-a\"",
+            .ttl = 600,
+            .status = "enable",
+            .line_id = default_line_id,
+        },
+        .{
+            .id = "2",
+            .value = "token-b",
+            .ttl = 600,
+            .status = "enable",
+            .line_id = default_line_id,
+        },
+    };
+    try std.testing.expect(txtRecordsContain(&records, "token-a"));
+    try std.testing.expect(txtRecordsContain(&records, "token-b"));
+    try std.testing.expect(!txtRecordsContain(&records, "token"));
+    try std.testing.expect(!txtRecordsContain(&records, "token-c"));
+}
+
+test "dnspod Record.List parsing exposes TXT id, value, line and TTL" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const body =
+        \\{"status":{"code":"1","message":"ok"},"records":[{"id":"11","name":"_acme-challenge","type":"TXT","value":"\"token-a\"","line":"默认","line_id":"0","ttl":"600","status":"enable"},{"id":"12","name":"_acme-challenge","type":"TXT","value":"token-b","line":"电信","line_id":"10=1","ttl":"600","status":"enable"}],"info":{"record_total":"2"}}
+    ;
+    const parsed = try parseJson(alloc, body);
+    const root = switch (parsed) {
+        .object => |map| map,
+        else => return error.DNSPodBadResponse,
+    };
+    try std.testing.expect(try checkStatus(alloc, &root, "Record.List", null, true));
+    const records = getArray(&root, "records") orelse return error.DNSPodBadResponse;
+    const first = switch (records[0]) {
+        .object => |map| map,
+        else => return error.DNSPodBadResponse,
+    };
+    try std.testing.expectEqualStrings("11", (try getScalar(alloc, &first, "id")).?);
+    try std.testing.expectEqualStrings("_acme-challenge", getString(&first, "name").?);
+    try std.testing.expectEqualStrings("TXT", getString(&first, "type").?);
+    try std.testing.expectEqualStrings("\"token-a\"", getString(&first, "value").?);
+    try std.testing.expectEqualStrings("默认", getString(&first, "line").?);
+    try std.testing.expectEqual(@as(?u64, 600), try getUint(alloc, &first, "ttl"));
+    try std.testing.expectEqual(true, try checkStatus(alloc, &root, "Record.List", null, false));
 }

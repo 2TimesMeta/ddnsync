@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
 const http = @import("http.zig");
+const txt = @import("dns_txt.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
@@ -12,6 +13,9 @@ const default_region = "cn-north-4";
 const content_type = "application/json";
 const zone_page_size = 500;
 const record_page_size = 500;
+const txt_record_type = "TXT";
+const txt_default_ttl: u32 = 300;
+const txt_max_ttl: u32 = 2147483647;
 
 const Param = struct {
     key: []const u8,
@@ -46,6 +50,7 @@ const RecordSet = struct {
     type: []const u8 = "",
     ttl: u32 = 0,
     records: []const []const u8 = &.{},
+    description: ?[]const u8 = null,
     status: []const u8 = "",
 };
 
@@ -550,6 +555,302 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(requested: u32) u32 {
+    if (requested == 0) return txt_default_ttl;
+    return @min(requested, txt_max_ttl);
+}
+
+/// Keep the TTL of an existing RRset when appending or removing one value.
+fn txtRecordSetTtl(requested: u32, current: u32) u32 {
+    if (current > 0) return current;
+    return effectiveTxtTtl(requested);
+}
+
+/// Huawei requires TXT record values in quoted presentation format. Backslash
+/// escapes are not accepted by the service, and ACME values never need them.
+fn huaweiTxtWire(alloc: Allocator, value: []const u8) ![]u8 {
+    if (std.mem.indexOfAny(u8, value, "\\\"") != null) {
+        return error.HuaweiCloudUnsupportedTxtValue;
+    }
+    return std.fmt.allocPrint(alloc, "\"{s}\"", .{value});
+}
+
+fn isTxtSpace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+}
+
+/// Decode one TXT presentation value. A value may consist of several quoted
+/// character strings, and quoted strings may contain backslash escapes.
+fn decodeTxtWire(alloc: Allocator, raw: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return alloc.dupe(u8, "");
+    if (trimmed[0] != '"') return alloc.dupe(u8, trimmed);
+
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < trimmed.len) {
+        while (index < trimmed.len and isTxtSpace(trimmed[index])) index += 1;
+        if (index >= trimmed.len) break;
+        if (trimmed[index] != '"') return error.InvalidTxtWireFormat;
+        index += 1;
+
+        var closed = false;
+        while (index < trimmed.len) {
+            const ch = trimmed[index];
+            if (ch == '"') {
+                index += 1;
+                closed = true;
+                break;
+            }
+            if (ch == '\\') {
+                index += 1;
+                if (index >= trimmed.len) return error.InvalidTxtWireFormat;
+                if (trimmed[index] >= '0' and trimmed[index] <= '9') {
+                    var octet: u16 = 0;
+                    var digits: usize = 0;
+                    while (digits < 3 and index < trimmed.len and
+                        trimmed[index] >= '0' and trimmed[index] <= '9')
+                    {
+                        octet = octet * 10 + (trimmed[index] - '0');
+                        index += 1;
+                        digits += 1;
+                    }
+                    if (octet > 255) return error.InvalidTxtWireFormat;
+                    try out.append(alloc, @intCast(octet));
+                } else {
+                    try out.append(alloc, trimmed[index]);
+                    index += 1;
+                }
+            } else {
+                try out.append(alloc, ch);
+                index += 1;
+            }
+        }
+        if (!closed) return error.InvalidTxtWireFormat;
+        if (index < trimmed.len and !isTxtSpace(trimmed[index])) {
+            return error.InvalidTxtWireFormat;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn huaweiTxtMatches(alloc: Allocator, record_value: []const u8, value: []const u8) bool {
+    const decoded = decodeTxtWire(alloc, record_value) catch {
+        return std.mem.eql(u8, txt.normalizeTxtContent(record_value), value);
+    };
+    return std.mem.eql(u8, decoded, value);
+}
+
+const TxtPlan = struct {
+    changed: bool,
+    records: []const []const u8,
+};
+
+fn planTxtAdd(
+    alloc: Allocator,
+    records: []const []const u8,
+    value: []const u8,
+) !TxtPlan {
+    for (records) |record| {
+        if (huaweiTxtMatches(alloc, record, value)) {
+            return .{ .changed = false, .records = records };
+        }
+    }
+    const wire = try huaweiTxtWire(alloc, value);
+    const out = try alloc.alloc([]const u8, records.len + 1);
+    @memcpy(out[0..records.len], records);
+    out[records.len] = wire;
+    return .{ .changed = true, .records = out };
+}
+
+fn planTxtRemove(
+    alloc: Allocator,
+    records: []const []const u8,
+    value: []const u8,
+) !TxtPlan {
+    var out: std.ArrayList([]const u8) = .empty;
+    var changed = false;
+    for (records) |record| {
+        if (huaweiTxtMatches(alloc, record, value)) {
+            changed = true;
+            continue;
+        }
+        try out.append(alloc, record);
+    }
+    if (!changed) return .{ .changed = false, .records = records };
+    return .{ .changed = true, .records = try out.toOwnedSlice(alloc) };
+}
+
+const TxtRecordSetBody = struct {
+    name: []const u8,
+    description: ?[]const u8 = null,
+    type: []const u8 = txt_record_type,
+    ttl: u32,
+    records: []const []const u8,
+};
+
+fn txtRecordSetBody(
+    alloc: Allocator,
+    fqdn_dot: []const u8,
+    records: []const []const u8,
+    ttl: u32,
+    description: []const u8,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, TxtRecordSetBody{
+        .name = fqdn_dot,
+        .description = if (description.len > 0) description else null,
+        .ttl = ttl,
+        .records = records,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn recordSetItemPath(
+    alloc: Allocator,
+    zone_id: []const u8,
+    recordset_id: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        alloc,
+        "/v2/zones/{s}/recordsets/{s}",
+        .{ zone_id, recordset_id },
+    );
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        alloc,
+        context.now,
+        context.logger,
+    );
+    const zones = try loadZones(&api, alloc, configured_zone);
+    const zone = try pickZone(alloc, fqdn, configured_zone, zones);
+    const matches = try listRecordSets(&api, alloc, zone.id, fqdn, txt_record_type);
+    if (matches.items.len > 1) {
+        if (context.logger) |log| {
+            log.err("Huawei Cloud DNS: multiple TXT record sets for {s}", .{fqdn});
+        }
+        return error.HuaweiCloudAmbiguousRecordSet;
+    }
+
+    const fqdn_dot = try std.fmt.allocPrint(alloc, "{s}.", .{fqdn});
+    if (matches.items.len == 0) {
+        const wire = try huaweiTxtWire(alloc, request.value);
+        const records = [_][]const u8{wire};
+        const body = try txtRecordSetBody(
+            alloc,
+            fqdn_dot,
+            records[0..],
+            effectiveTxtTtl(request.ttl_seconds),
+            "",
+        );
+        const path = try std.fmt.allocPrint(alloc, "/v2/zones/{s}/recordsets", .{zone.id});
+        const response = try api.send(.POST, "POST", path, &.{}, body);
+        try failIfError(&api, response.status, response.body, "CreateRecordSet");
+        if (context.logger) |log| {
+            log.info("Huawei Cloud DNS: created TXT {s}", .{fqdn});
+        }
+        return .created;
+    }
+
+    const recordset = matches.items[0];
+    const plan = try planTxtAdd(alloc, recordset.records, request.value);
+    if (!plan.changed) return .unchanged;
+
+    const path = try recordSetItemPath(alloc, zone.id, recordset.id);
+    const body = try txtRecordSetBody(
+        alloc,
+        fqdn_dot,
+        plan.records,
+        txtRecordSetTtl(request.ttl_seconds, recordset.ttl),
+        recordset.description orelse "",
+    );
+    const response = try api.send(.PUT, "PUT", path, &.{}, body);
+    try failIfError(&api, response.status, response.body, "UpdateRecordSet");
+    if (context.logger) |log| {
+        log.info("Huawei Cloud DNS: added TXT value for {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        alloc,
+        context.now,
+        context.logger,
+    );
+    const zones = try loadZones(&api, alloc, configured_zone);
+    const zone = try pickZone(alloc, fqdn, configured_zone, zones);
+    const matches = try listRecordSets(&api, alloc, zone.id, fqdn, txt_record_type);
+    if (matches.items.len == 0) return .missing;
+    if (matches.items.len > 1) {
+        if (context.logger) |log| {
+            log.err("Huawei Cloud DNS: multiple TXT record sets for {s}", .{fqdn});
+        }
+        return error.HuaweiCloudAmbiguousRecordSet;
+    }
+
+    const recordset = matches.items[0];
+    const plan = try planTxtRemove(alloc, recordset.records, request.value);
+    if (!plan.changed) return .missing;
+
+    const path = try recordSetItemPath(alloc, zone.id, recordset.id);
+    if (plan.records.len == 0) {
+        const response = try api.send(.DELETE, "DELETE", path, &.{}, null);
+        try failIfError(&api, response.status, response.body, "DeleteRecordSet");
+        if (context.logger) |log| {
+            log.info("Huawei Cloud DNS: deleted TXT {s}", .{fqdn});
+        }
+        return .deleted;
+    }
+
+    const fqdn_dot = try std.fmt.allocPrint(alloc, "{s}.", .{fqdn});
+    const body = try txtRecordSetBody(
+        alloc,
+        fqdn_dot,
+        plan.records,
+        txtRecordSetTtl(request.ttl_seconds, recordset.ttl),
+        recordset.description orelse "",
+    );
+    const response = try api.send(.PUT, "PUT", path, &.{}, body);
+    try failIfError(&api, response.status, response.body, "UpdateRecordSet");
+    if (context.logger) |log| {
+        log.info("Huawei Cloud DNS: removed TXT value for {s}", .{fqdn});
+    }
+    return .deleted;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "huaweicloud",
+    .cap = .{
+        .mode = .rrset,
+        .supports_ttl = true,
+        .ttl_min = 1,
+        .ttl_max = txt_max_ttl,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "SDK-HMAC-SHA256 matches the official SDK vector" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -584,4 +885,124 @@ test "Huawei query is sorted and RFC3986 encoded" {
     try std.testing.expectEqualStrings("limit=500&name=w%20w.example.com.&type=public", query);
     _ = Zone;
     _ = version;
+}
+
+test "Huawei Cloud TXT capabilities and wire helpers" {
+    try std.testing.expectEqual(txt.TxtMode.rrset, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expect(!txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 2147483647), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 300), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 2147483647), effectiveTxtTtl(0xffffffff));
+    try std.testing.expectEqual(@as(u32, 3600), txtRecordSetTtl(60, 3600));
+    try std.testing.expectEqual(@as(u32, 300), txtRecordSetTtl(0, 0));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const quoted = try huaweiTxtWire(alloc, "acme-token_1");
+    try std.testing.expectEqualStrings("\"acme-token_1\"", quoted);
+    try std.testing.expect(huaweiTxtMatches(alloc, quoted, "acme-token_1"));
+    try std.testing.expect(!huaweiTxtMatches(alloc, quoted, "acme-token_2"));
+    try std.testing.expectEqualStrings("abc", try decodeTxtWire(alloc, "\"abc\""));
+    try std.testing.expectEqualStrings(
+        "part onepart two",
+        try decodeTxtWire(alloc, "\"part one\" \"part two\""),
+    );
+    try std.testing.expectError(
+        error.HuaweiCloudUnsupportedTxtValue,
+        huaweiTxtWire(alloc, "bad\\value"),
+    );
+}
+
+test "Huawei Cloud TXT plan preserves other values and metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const existing = [_][]const u8{ "\"keep-me\"", "\"other\"" };
+    const duplicate = try planTxtAdd(alloc, existing[0..], "keep-me");
+    try std.testing.expect(!duplicate.changed);
+    try std.testing.expectEqual(@as(usize, 2), duplicate.records.len);
+
+    const added = try planTxtAdd(alloc, existing[0..], "new-token");
+    try std.testing.expect(added.changed);
+    try std.testing.expectEqual(@as(usize, 3), added.records.len);
+    try std.testing.expectEqualStrings("\"keep-me\"", added.records[0]);
+    try std.testing.expectEqualStrings("\"other\"", added.records[1]);
+    try std.testing.expectEqualStrings("\"new-token\"", added.records[2]);
+
+    const removed = try planTxtRemove(alloc, added.records, "new-token");
+    try std.testing.expect(removed.changed);
+    try std.testing.expectEqual(@as(usize, 2), removed.records.len);
+    try std.testing.expectEqualStrings("\"keep-me\"", removed.records[0]);
+    try std.testing.expectEqualStrings("\"other\"", removed.records[1]);
+
+    const missing = try planTxtRemove(alloc, removed.records, "new-token");
+    try std.testing.expect(!missing.changed);
+    try std.testing.expectEqual(@as(usize, 2), missing.records.len);
+
+    const only = [_][]const u8{added.records[2]};
+    const emptied = try planTxtRemove(alloc, only[0..], "new-token");
+    try std.testing.expect(emptied.changed);
+    try std.testing.expectEqual(@as(usize, 0), emptied.records.len);
+
+    const body = try txtRecordSetBody(
+        alloc,
+        "_acme-challenge.example.com.",
+        removed.records,
+        3600,
+        "keep-description",
+    );
+    const Parsed = struct {
+        name: []const u8 = "",
+        description: []const u8 = "",
+        type: []const u8 = "",
+        ttl: u32 = 0,
+        records: []const []const u8 = &.{},
+    };
+    const parsed = try std.json.parseFromSliceLeaky(Parsed, alloc, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    try std.testing.expectEqualStrings("_acme-challenge.example.com.", parsed.name);
+    try std.testing.expectEqualStrings("TXT", parsed.type);
+    try std.testing.expectEqualStrings("keep-description", parsed.description);
+    try std.testing.expectEqual(@as(u32, 3600), parsed.ttl);
+    try std.testing.expectEqual(@as(usize, 2), parsed.records.len);
+    try std.testing.expectEqualStrings("\"keep-me\"", parsed.records[0]);
+
+    const without_description = try txtRecordSetBody(
+        alloc,
+        "_acme-challenge.example.com.",
+        removed.records,
+        300,
+        "",
+    );
+    try std.testing.expect(std.mem.indexOf(u8, without_description, "\"description\"") == null);
+}
+
+test "Huawei Cloud TXT recordset response keeps description metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const with_description =
+        "{\"recordsets\":[{\"id\":\"r1\",\"name\":\"_acme-challenge.example.com.\"," ++
+        "\"type\":\"TXT\",\"ttl\":3600,\"records\":[\"\\\"old\\\"\"]," ++
+        "\"description\":\"keep-me\",\"status\":\"ACTIVE\"}],\"metadata\":{\"total_count\":1}}";
+    const parsed = try parseJson(RecordSetListResponse, alloc, with_description);
+    try std.testing.expectEqual(@as(usize, 1), parsed.recordsets.len);
+    try std.testing.expectEqualStrings("keep-me", parsed.recordsets[0].description.?);
+    try std.testing.expectEqual(@as(u32, 3600), parsed.recordsets[0].ttl);
+
+    const without_description =
+        "{\"recordsets\":[{\"id\":\"r2\",\"name\":\"_acme-challenge.example.com.\"," ++
+        "\"type\":\"TXT\",\"ttl\":300,\"records\":[\"\\\"old\\\"\"]," ++
+        "\"description\":null,\"status\":\"ACTIVE\"}],\"metadata\":{\"total_count\":1}}";
+    const parsed_null = try parseJson(RecordSetListResponse, alloc, without_description);
+    try std.testing.expect(parsed_null.recordsets[0].description == null);
 }

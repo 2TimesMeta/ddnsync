@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
@@ -309,6 +310,31 @@ const Api = struct {
         };
         _ = try self.call(alloc, "UpdateDomainRecord", &params, now, "update DNS record");
     }
+
+    fn addTxtRecord(
+        self: *Api,
+        alloc: Allocator,
+        zone: []const u8,
+        host: []const u8,
+        value: []const u8,
+        ttl: u32,
+        now: i64,
+    ) !void {
+        const ttl_text = try std.fmt.allocPrint(alloc, "{d}", .{ttl});
+        const params = txtAddParams(zone, host, value, ttl_text);
+        _ = try self.call(alloc, "AddDomainRecord", &params, now, "create TXT record");
+    }
+
+    fn deleteRecord(
+        self: *Api,
+        alloc: Allocator,
+        zone: []const u8,
+        id: []const u8,
+        now: i64,
+    ) !void {
+        const params = deleteRecordParams(zone, id);
+        _ = try self.call(alloc, "DeleteDomainRecord", &params, now, "delete DNS record");
+    }
 };
 
 fn parseJson(comptime T: type, alloc: Allocator, body: []const u8) !T {
@@ -504,6 +530,113 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return default_ttl;
+    return @min(ttl, max_ttl);
+}
+
+fn txtAddParams(
+    zone: []const u8,
+    host: []const u8,
+    value: []const u8,
+    ttl_text: []const u8,
+) [5]common.Param {
+    return .{
+        .{ .key = "Domain", .value = zone },
+        .{ .key = "Host", .value = host },
+        .{ .key = "Type", .value = "TXT" },
+        .{ .key = "Value", .value = value },
+        .{ .key = "Ttl", .value = ttl_text },
+    };
+}
+
+fn deleteRecordParams(zone: []const u8, id: []const u8) [2]common.Param {
+    return .{
+        .{ .key = "Domain", .value = zone },
+        .{ .key = "Id", .value = id },
+    };
+}
+
+fn txtRecordMatches(record: Record, host: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.record_type, "TXT")) return false;
+    if (!hostMatches(record.host, host)) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.value), value);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone") orelse
+        return error.ShidaiZoneRequired;
+    const zone = try common.normalizeName(alloc, configured_zone);
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    if (!common.zoneMatches(fqdn, zone)) return error.ShidaiZoneMismatch;
+    const host = try common.relativeHost(alloc, fqdn, zone);
+
+    var api = try Api.init(context.entry, context.client, alloc, context.io, context.logger);
+    const records = try api.describeRecords(alloc, zone, context.now);
+    for (records) |record| {
+        if (txtRecordMatches(record, host, request.value)) return .unchanged;
+    }
+
+    try api.addTxtRecord(
+        alloc,
+        zone,
+        host,
+        request.value,
+        effectiveTxtTtl(request.ttl_seconds),
+        context.now,
+    );
+    if (context.logger) |log| {
+        log.info("Shidai: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone") orelse
+        return error.ShidaiZoneRequired;
+    const zone = try common.normalizeName(alloc, configured_zone);
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    if (!common.zoneMatches(fqdn, zone)) return error.ShidaiZoneMismatch;
+    const host = try common.relativeHost(alloc, fqdn, zone);
+
+    var api = try Api.init(context.entry, context.client, alloc, context.io, context.logger);
+    const records = try api.describeRecords(alloc, zone, context.now);
+    var removed = false;
+    for (records) |record| {
+        if (!txtRecordMatches(record, host, request.value)) continue;
+        try api.deleteRecord(alloc, zone, record.id, context.now);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Shidai: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "shidai",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = 1,
+        .ttl_max = max_ttl,
+        .requires_zone = true,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "Shidai signature matches the v2 HMAC-SHA1 vector" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -547,4 +680,79 @@ test "Shidai record parsing accepts mixed-case IDs and TTLs" {
     try std.testing.expect(hostMatches("@", "@"));
     try std.testing.expect(hostMatches("", "@"));
     _ = parseJson;
+}
+
+test "Shidai TXT capabilities, TTL clamp and request parameters" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expect(txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(max_ttl, txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 120), effectiveTxtTtl(120));
+    try std.testing.expectEqual(max_ttl, effectiveTxtTtl(max_ttl + 1));
+
+    const add = txtAddParams("example.com", "_acme-challenge", "token", "600");
+    try std.testing.expectEqualStrings("Domain", add[0].key);
+    try std.testing.expectEqualStrings("example.com", add[0].value);
+    try std.testing.expectEqualStrings("Host", add[1].key);
+    try std.testing.expectEqualStrings("_acme-challenge", add[1].value);
+    try std.testing.expectEqualStrings("Type", add[2].key);
+    try std.testing.expectEqualStrings("TXT", add[2].value);
+    try std.testing.expectEqualStrings("Value", add[3].key);
+    try std.testing.expectEqualStrings("token", add[3].value);
+    try std.testing.expectEqualStrings("Ttl", add[4].key);
+    try std.testing.expectEqualStrings("600", add[4].value);
+
+    const del = deleteRecordParams("example.com", "19370");
+    try std.testing.expectEqualStrings("Domain", del[0].key);
+    try std.testing.expectEqualStrings("example.com", del[0].value);
+    try std.testing.expectEqualStrings("Id", del[1].key);
+    try std.testing.expectEqualStrings("19370", del[1].value);
+}
+
+test "Shidai TXT matching ignores quotes and preserves other records" {
+    const records = [_]Record{
+        .{
+            .id = "1",
+            .host = "_acme-challenge",
+            .record_type = "TXT",
+            .value = "other-token",
+            .ttl = 600,
+        },
+        .{
+            .id = "2",
+            .host = "_ACME-challenge",
+            .record_type = "txt",
+            .value = "\"token\"",
+            .ttl = 600,
+        },
+        .{
+            .id = "3",
+            .host = "www",
+            .record_type = "TXT",
+            .value = "token",
+            .ttl = 600,
+        },
+        .{
+            .id = "4",
+            .host = "",
+            .record_type = "TXT",
+            .value = "token",
+            .ttl = 600,
+        },
+        .{
+            .id = "5",
+            .host = "_acme-challenge",
+            .record_type = "A",
+            .value = "token",
+            .ttl = 600,
+        },
+    };
+    try std.testing.expect(!txtRecordMatches(records[0], "_acme-challenge", "token"));
+    try std.testing.expect(txtRecordMatches(records[1], "_acme-challenge", "token"));
+    try std.testing.expect(!txtRecordMatches(records[2], "_acme-challenge", "token"));
+    try std.testing.expect(txtRecordMatches(records[3], "@", "token"));
+    try std.testing.expect(!txtRecordMatches(records[4], "_acme-challenge", "token"));
 }

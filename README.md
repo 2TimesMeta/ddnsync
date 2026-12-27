@@ -1,8 +1,8 @@
 # DDNSync
 
-DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，使用 Zig 实现并静态链接。它只负责获取公网 IP、调用 DNS 服务商接口更新解析记录，以及发送 Webhook；不内置 Web 服务。管理界面由独立的 KoolCenter 插件提供，配置与运行时状态均为 JSON。
+DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，使用 Zig 实现并静态链接。它负责获取公网 IP、调用 DNS 服务商接口更新解析记录、发送 Webhook，并可通过 DNS-01 自动申请与续期证书；不内置 Web 服务。管理界面由独立的 KoolCenter 插件提供，配置与运行时状态均为 JSON。
 
-- 当前版本：`0.3.0`（P2）
+- 当前版本：`0.4.0`
 - 当前已接入的服务商（共 22 家）：Cloudflare、阿里云 DNS、腾讯云 DNSPod、DNSPod Token（传统 API）、华为云 DNS、百度智能云 BCD、deSEC、Porkbun、NameSilo、GoDaddy、IBM NS1 Connect、Dynadot、雨云、Eranet、Namecheap、DNSLA、Gcore DNS、腾讯云 EdgeOne、时代互联（Now.cn）、阿里云 ESA、Tnet.hk、自定义 Callback
 - 许可证：MIT
 - 插件仓库：[koolcenter_ddnsync](https://github.com/2TimesMeta/koolcenter_ddnsync)
@@ -13,6 +13,7 @@ DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，�
 - **多服务商**：支持上述 22 家服务商；多数支持自动探测所属域名，也可用可选字段 `zone` 指定主域名。不同服务商的认证方式、TTL 范围、IPv6 支持与记录限制由 `providers` 元数据描述，配置校验会强制执行这些限制。
 - **Cloudflare**：支持 API Token 或 Global API Key（邮箱 + Key）认证；自动探测 Zone，也可手动填写 `zone_id`。
 - **特殊接入**：自定义 Callback 可按 IP 变化调用任意 HTTP 接口；Namecheap 与 Dynadot 使用官方动态 DNS 密码接口；Eranet／时代互联／Tnet.hk 使用域名级 API Key。
+- **DNS-01 证书**：内置 Zig 原生 ACME 客户端，通过除 Callback 外的 21 家 DNS 服务商 TXT API 自动申请与续期免费通配符证书；内置 Let's Encrypt、Google Trust Services（EAB）与 ZeroSSL（兼容）预设及自定义 ACME 目录。只输出证书文件，不修改路由器管理 HTTPS。
 - **调度**：按 `interval_secs` 检测 IP；IP 变化时立即更新，IP 未变化时每 `cache_times` 次检测向服务商核对一次。
 - **DNS 条目开关**：每个条目可独立启用或暂停；暂停后保留配置，但跳过检测、同步与通知。
 - **HTTP 请求控制**：可配置单次请求超时（1–120 秒）与读取请求重试次数（0–5 次）；仅 GET / HEAD 请求自动重试，Webhook 使用独立的重试策略。
@@ -20,7 +21,7 @@ DDNSync 是一个面向 Linux 路由器的轻量级动态域名解析内核，�
 - **日志控制**：内核日志支持 `info` / `warn` / `error` 级别过滤、单文件大小上限与轮转保留份数。
 - **热重载**：保存配置时通过控制面通知守护进程重新加载，无需重启进程。
 - **控制面**：Unix domain socket，控制命令与状态均为 JSON；不监听任何 TCP / UDP 端口。
-- **安全写入**：配置文件 `0600`、运行时目录 `0700`、控制 socket `0600`；`config get` 会把凭据中的密钥字段替换为 `********`，`config set` 遇到该掩码时保留旧值。
+- **安全写入**：配置文件 `0600`、运行时目录 `0700`、控制 socket `0600`；`config get` 会把凭据中的密钥字段（包括证书任务的 EAB HMAC 密钥）替换为 `********`，`config set` 遇到该掩码时保留旧值。ACME 账户私钥与证书私钥单独保存为 `0600` 文件，不写入 `config.json`。
 - **静态交叉编译**：发布 `aarch64-linux-musl` 与 `arm-linux-musleabihf` 两个目标。
 
 ## 构建
@@ -58,6 +59,7 @@ ddnsync providers
 ddnsync interfaces
 ddnsync config init|validate|get|set [--config PATH] [--file PATH]
 ddnsync webhook test --file PATH
+ddnsync cert status|request|issue [--config PATH] [--id ID] [--runtime-dir PATH] [--log PATH]
 ddnsync run --config PATH [--runtime-dir PATH] [--log PATH]
 ddnsync ctl status|update|reload [--runtime-dir PATH]
 ```
@@ -66,11 +68,14 @@ ddnsync ctl status|update|reload [--runtime-dir PATH]
 | --- | --- |
 | `config init` | 指定路径不存在时创建默认配置。 |
 | `config validate` | 读取并校验配置文件。 |
-| `config get` | 返回配置，凭据密钥字段会被掩码。 |
-| `config set --file PATH` | 校验并保存配置；自动补充新 DNS 条目的 `id`，合并掩码密钥，并在守护进程运行时通知热重载。 |
-| `providers` | 返回服务商元数据（`credential_fields`、`supports_ttl`、`ttl_min`、`ttl_max`、`ttl_help` 等）和 IP 获取方式，供界面动态渲染表单。 |
+| `config get` | 返回配置，凭据密钥字段与证书任务 EAB HMAC 密钥会被掩码。 |
+| `config set --file PATH` | 校验并保存配置；自动补充新 DNS 条目和证书任务的 `id`，合并掩码密钥，并在守护进程运行时通知热重载。 |
+| `providers` | 返回服务商元数据（`credential_fields`、`supports_ttl`、`ttl_min`、`ttl_max`、`ttl_help` 等）、CA 预设（`ca_presets`）、支持 TXT 的服务商列表（`txt_providers`）和 IP 获取方式，供界面动态渲染表单。 |
 | `interfaces` | 返回当前可用网卡地址（IPv4 / IPv6）。 |
 | `webhook test --file PATH` | 读取与 Webhook 配置相同结构的 JSON（可附加 `timeout_secs`）并发送一次测试请求；不修改配置或运行状态，返回 `delivered`、HTTP 状态、方法与耗时。 |
+| `cert status` | 读取 `<config-dir>/acme/status.json`，返回各证书任务的最近状态、证书有效期与文件路径。 |
+| `cert request --id ID` | 在运行中的守护进程里排队一次证书申请或续期；要求任务已启用且已同意 CA 服务条款。请求写入 `<runtime-dir>/cert_requests/`，由后台证书 worker 异步处理。 |
+| `cert issue --id ID` | 同步执行一次证书签发，输出包含 `ok`、`success`、`code`、`message`、`not_before`、`not_after` 与 `account_url` 的 JSON；失败时退出码为 1。仅用于诊断或离线操作，运行中的 worker 可能同时处理同一任务。 |
 | `run` | 前台运行守护进程；启动时立即执行一轮检测。 |
 | `ctl status` | 返回 `{ok, running, state}`；守护进程未运行时读取上次的状态文件。 |
 | `ctl update` | 请求守护进程立即执行一轮检测与同步；请求和本轮完成会写入 INFO 日志。 |
@@ -133,6 +138,24 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
       "ttl": 0
     }
   ],
+  "certificates": [
+    {
+      "id": "fedcba9876543210",
+      "name": "网站通配符证书",
+      "enabled": true,
+      "auto_renew": true,
+      "ca": "letsencrypt",
+      "staging": false,
+      "directory_url": "",
+      "email": "admin@example.com",
+      "eab_kid": "",
+      "eab_hmac_key": "",
+      "terms_of_service_agreed": true,
+      "profile": "",
+      "dns_entry_id": "0123456789abcdef",
+      "domains": ["example.com", "*.example.com"]
+    }
+  ],
   "webhook": {
     "url": "",
     "body": "",
@@ -147,7 +170,7 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 }
 ```
 
-新增的 HTTP、日志与 Webhook 可靠性字段均可省略，省略时使用默认值；现有版本 `1` 配置无需迁移。
+新增的 HTTP、日志、Webhook 与 `certificates` 字段均可省略，省略时使用默认值（`certificates` 为空数组）；现有版本 `1` 配置无需迁移。
 
 ### 字段规则
 
@@ -164,7 +187,7 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 | `dns[].enabled` | 是否执行该条目，默认 `true`。设为 `false` 时保留配置但跳过检测、同步和通知；停用条目仍会校验服务商、凭据与已启用协议族的配置。 |
 | `dns[].provider` | 服务商标识，支持的 22 家服务商见下文“服务商凭据”与各服务商小节。 |
 | `dns[].ttl` | `0` 或服务商允许的秒数。`0` 表示自动/沿用当前记录（各服务商语义见下表）。 |
-| `ipv4.enable` / `ipv6.enable` | 启用的条目至少启用一个协议族；停用条目允许两个协议族都关闭。 |
+| `ipv4.enable` / `ipv6.enable` | 启用的条目至少启用一个协议族才会执行 DDNS 更新；两个协议族都关闭时允许保存，条目可用于证书 TXT 验证或仅保存凭据。 |
 | `ipv4.get` / `ipv6.get` | `interface`、`url` 或 `command`。 |
 | `interface` | `get=interface` 时必填，例如 `ppp0`、`br0`。 |
 | `url` | `get=url` 时必填，必须是 `http://` 或 `https://` 地址；响应文本中提取第一个合法 IP。 |
@@ -180,6 +203,47 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 | `webhook.notify_on_failure` | 连续失败达到阈值时是否发送通知，默认 `true`。 |
 | 密钥字段 | 服务商元数据中标记为敏感（`secret=true`）的凭据字段，例如 `api_token`、`api_key`、`secret_api_key`、`access_key_secret`、`security_token`、`secret_key`、`token`、`secret_access_key`、`personal_access_token`、`ddns_password` 等。`config get` 把这些字段替换为 `********`；保存时这个掩码代表“保持原值”，空字符串代表清除。 |
 | `api_base`（高级） | 可选，覆盖服务商 API 基址。用于专用接入点或本地 mock 测试；生产环境应使用 HTTPS 且只指向可信地址。 |
+
+### 证书任务（`certificates`）
+
+证书功能只使用 ACME DNS-01 验证，用于其它域名和服务，不会部署到路由器管理 HTTPS，也不会修改系统已有的 Let's Encrypt 证书。ACME 协议与 JWS/CSR/账户处理全部由 Zig 实现，不依赖外部 ACME 客户端运行时。
+
+支持的 CA 预置：
+
+| `ca` | 说明 | EAB | 测试环境 |
+| --- | --- | --- | --- |
+| `letsencrypt` | Let's Encrypt，默认推荐 | 否 | 支持 `staging=true` |
+| `google-trust-services` | Google Trust Services；首次注册账户需在 Google Cloud 启用 Public CA API 并创建 EAB 凭据 | 是 | 支持 `staging=true` |
+| `zerossl` | ZeroSSL 兼容选项；其免费计划已宣布自 2027-01-01 起不再包含通配符证书 | 是 | 不支持 |
+| `custom` | 自定义 ACME 目录；`directory_url` 必填且必须以 `https://` 开头 | 视目录而定 | 不适用 |
+
+每个任务的主要字段：
+
+- `ca`、`staging`、`directory_url`、`email`、`profile`：选择 CA 与账户参数。`directory_url` 留空时使用预置 CA 的官方目录；填写后覆盖默认目录。`profile` 原样透传给支持 ACME profile 的 CA。`staging=true` 仅对提供测试目录的预置 CA 有效。
+- `eab_kid`、`eab_hmac_key`：EAB 凭据，两项必须同时填写。`eab_hmac_key` 在 `config get` 中显示为 `********`，保存时保持该掩码可沿用原值。同一 ACME 目录的任务共享一个账户；EAB 只在首次创建该账户时使用，后续任务可以留空。
+- `dns_entry_id`：引用 `dns` 数组中的一个条目，用于写入和清理 `_acme-challenge` TXT 记录。除 Callback 外的 21 家 DNS 服务商均支持；Callback 不是 DNS 服务商，配置校验会拒绝引用它的证书任务。
+- `domains`：支持的证书域名，必须由所引用的 DNS 凭据管理。通配符只允许最左侧的一级形式（如 `*.example.com`），且不包含根域本身；需要同时覆盖根域和通配符时应分别填写。
+- `enabled`、`auto_renew`：任务启用后在守护进程运行时自动处理。`auto_renew=true` 时，缺少证书的任务会自动首次申请，已有证书在到期前约三分之一有效期（最多 30 天）进入续期窗口。`enabled=false` 不自动运行；`auto_renew=false` 只保留手动“立即申请/续期”。首次自动检查在守护进程启动后约 30 秒进行，之后每小时一次；失败后 6 小时内不会自动重试。
+- `terms_of_service_agreed`：必须为 `true` 才会调用 CA；页面默认不勾选，需要用户主动确认。
+
+Namecheap 和 Dynadot 的 TXT 管理与 DDNS 更新使用不同凭据模式：
+
+- Namecheap DNS 条目需额外填写 `api_user`、`api_key`、`user_name`、`client_ip`，并提供 `zone` 或显式的 `sld` + `tld`。Namecheap API 要求启用 API 访问、把当前公网 IPv4 加入白名单，且域名使用 BasicDNS；固定 IP 白名单与动态地址的冲突需要在账号侧解决。
+- Dynadot DNS 条目需额外填写旧版 Domain API 的 `api_key`，并保留 `zone`。旧 API 已标记为计划退役，TXT 路径通过 `get_dns` / `set_dns2` 全量写回域名 DNS 设置。
+
+本地文件与状态：
+
+- ACME 账户密钥与账户地址保存在 `<config-dir>/acme/accounts/`，按目录 URL 的 SHA-256 命名；密钥文件权限为 `0600`，目录为 `0700`。账户私钥不会写入 `config.json`。
+- 证书输出到 `<config-dir>/certificates/<task-id>/`：
+  - `fullchain.pem`：CA 返回的完整证书链；
+  - `privkey.pem`：对应的 P-256 私钥，权限 `0600`；
+  - `cert.pem`：叶证书；
+  - `chain.pem`：中间证书链；
+  - `meta.json`：任务域名、CA、目录、有效期、指纹与签发时间，供续期检查使用。
+  输出目录权限为 `0755`，证书文件为 `0644`。需要读取私钥的其它服务应以具备权限的用户运行或自行复制并调整权限。
+- 证书状态保存在 `<config-dir>/acme/status.json`；后台证书 worker 只在任务或证书状态变化时写入。
+- 后台 worker 通过 `<runtime-dir>/cert_requests/` 接收手动请求，轮询后会删除请求文件。
+- 签发时在内核中固定等待 60 秒再触发 ACME 验证；验证记录删除失败会记录警告并重试，但不会阻止已成功签发的证书写入。
 
 ### HTTP 超时与重试
 
@@ -204,9 +268,10 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 
 - `zone`（可选）：主域名，例如 `example.com`。留空时自动探测；填写后可减少 API 调用，也能在账号同时管理父/子域名时明确目标。
 - `api_base`（高级）：覆盖服务商 API 基址，主要用于专用接入点或本地 mock 测试；生产环境应使用 HTTPS 且只指向可信地址。
-- Cloudflare 可使用 `zone_id` 或域名；多数服务商按域名名称查找所属 Zone，Eranet、时代互联、Tnet.hk、Dynadot 与 Namecheap 必须显式填写 `zone`；Callback 没有 Zone 概念。
+- Cloudflare 可使用 `zone_id` 或域名；多数服务商按域名名称查找所属 Zone，Eranet、时代互联、Tnet.hk 与 Dynadot 必须显式填写 `zone`；Namecheap 可使用 `zone`，或显式的 `sld` + `tld`；Callback 没有 Zone 概念。
 - A 与 AAAA 记录分开处理；同一主机 + 类型存在多条默认线路记录时会逐条更新。
-- 服务商元数据包含 `supports_ttl` 与 `supports_ipv6`。Namecheap 仅支持 IPv4 A 记录且不支持 TTL，配置校验会拒绝 IPv6 和非零 TTL；页面会禁用对应控件。
+- 服务商元数据包含 `supports_ttl` 与 `supports_ipv6`。Namecheap 的 DDNS 模式仅支持 IPv4 A 记录且不支持 TTL，配置校验会拒绝 IPv6 和非零 TTL；页面会禁用对应控件。
+- 除 Callback 外的所有 DNS 服务商同时支持证书 TXT 管理，默认复用上述 DDNS 凭据；Namecheap 与 Dynadot 的 TXT 模式需要额外 API 凭据，详见各自小节。
 
 TTL 规则：
 
@@ -226,7 +291,7 @@ TTL 规则：
 | Dynadot | 使用 300 秒 | 300–28800 | 按 300/600/1800/3600/7200/14400/28800 向下取档 |
 | 雨云 | 新建使用 300；更新沿用现有 TTL | 60–28800 | 常用档位 60/300/600/900/1800/3600/7200/14400/28800 |
 | Eranet | 新建使用 600；更新沿用现有 TTL | 1–2147483647 | 实际下限按套餐（1/10/60/600 秒） |
-| Namecheap | 不支持 TTL，必须为 0 | — | 仅 IPv4 A 记录；原生动态 DNS 接口 |
+| Namecheap | 不支持 TTL，必须为 0 | — | DDNS 模式仅 IPv4 A 记录；原生动态 DNS 接口 |
 | DNSLA | 新建使用 600；更新沿用现有 TTL | 1–4294967295 | 实际最低受套餐 `minTTL` 限制 |
 | Gcore DNS | 新建使用 60；更新沿用现有 TTL | 1–4294967295 | 官方未公开范围，建议使用较小值 |
 | 腾讯云 EdgeOne | 新建使用 300；更新沿用现有 TTL | 60–86400 | EdgeOne 默认 300 |
@@ -339,10 +404,12 @@ TTL 规则：
 
 #### Dynadot（`dynadot`）
 
-凭据：`ddns_password`、`zone`（均必填）。
+凭据（DDNS 模式）：`ddns_password`、`zone`；凭据（证书 TXT 模式）：`api_key`、`zone`。可以只填写其中一种模式；`zone` 在两种模式下均必填。
 
 - 使用 Dynadot 原生动态 DNS 更新接口；密码按根域生成，需要先在 Dynadot DNS 中启用 Dynamic DNS。
 - 该接口没有读取能力，因此每次触发都会发出更新请求；遇到地址未变化时也不会跳过。
+- 证书 TXT 管理使用旧版 Domain API（`https://api.dynadot.com/api3.xml`）：读取 `get_dns` 后以 `set_dns2` 全量写回，保留 A/AAAA/CNAME/MX 等其它记录与域级 TTL。`api_key` 与动态 DNS 密码是两套凭据。
+- Dynadot 旧 API 已标记为计划退役；API Key 模式还可能受到主记录/子记录数量上限和速率限制。
 - TTL 只支持 300/600/1800/3600/7200/14400/28800 秒，填写其他值会向下取最近档位；填写 0 等价于 300 秒。
 - 官方文档：[Dynadot API](https://www.dynadot.com/domain/api-documentation)。
 
@@ -367,11 +434,12 @@ TTL 规则：
 
 #### Namecheap（`namecheap`）
 
-凭据：`ddns_password`、`zone`（均必填）。
+凭据（DDNS 模式）：`ddns_password`、`zone`；凭据（证书 TXT 模式）：`api_user`、`api_key`、`user_name`、`client_ip`，以及 `zone` 或显式的 `sld` + `tld`。可以同时填写或只填写一种模式。
 
 - 使用 Namecheap 原生动态 DNS 更新接口（`https://dynamicdns.park-your-domain.com/update`），密码在 Advanced DNS 的 Dynamic DNS 区域按域名生成。
 - 仅支持 IPv4 `A` 记录，且 TTL 必须为 `0`；配置校验会拒绝启用 IPv6 或填写非零 TTL。目标记录需要先在 Namecheap 面板设置为 `A + Dynamic DNS Record`。
-- 不使用 Namecheap API Key 模式：其静态 IP 白名单不适合动态地址；动态 DNS 接口没有读取能力，每次触发都会发出更新请求。
+- DDNS 更新仍使用原生动态 DNS 接口；证书 TXT 管理使用 Namecheap XML API（`getHosts` / `setHosts`）。API Key 模式不用于动态 A 记录更新。
+- Namecheap API 要求启用 API 访问、把当前公网 IPv4 加入白名单，且域名使用 Namecheap BasicDNS；固定 IP 白名单与动态地址的冲突需在账号侧解决。全量写回会保留 A/AAAA/CNAME/MX/TXT 等记录，但 API 资格、只读状态重建和记录数量限制以服务商为准。
 - TTL 与 IPv6 能力通过元数据 `supports_ttl=false`、`supports_ipv6=false` 暴露给页面和配置校验。
 - 官方说明：[Dynamic DNS 更新说明](https://www.namecheap.com/support/knowledgebase/article.aspx/29/11/how-to-dynamically-update-the-hosts-ip-with-an-http-request/)。
 
@@ -466,12 +534,14 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 
 ## 运行时
 
-- 守护进程是单进程前台程序，启动时立即执行一轮，之后每秒检查控制标志和倒计时。
+- 守护进程是单进程前台程序，主循环启动时立即执行一轮，之后每秒检查控制标志和倒计时；控制面与证书处理分别运行在后台线程中，均使用独立 HTTP 客户端和线程局部 HTTP 配置。
+- 证书 worker 在启动后约 30 秒进行首次自动检查，之后每小时检查一次；通过 2 秒轮询处理手动请求。它读取同一配置文件，只在证书/任务状态变化时更新 `<config-dir>/acme/status.json`。配置热重载会通过原子标志请求立即检查。
 - 收到控制面的 `update` 命令后会立即清零倒计时，并写入 `Immediate update requested`；本轮检测、同步与状态文件写入完成后写入 `Immediate update cycle finished`。这两条均为 INFO 级别，受 `log_level` 过滤。
 - 控制面位于 `<runtime-dir>/control.sock`。每个连接发送一行命令（`status` / `update` / `reload` / `ping`），响应为一行 JSON；权限 `0600`，运行时目录权限 `0700`。
 - 状态文件位于 `<runtime-dir>/state.json`，包含版本、PID、启动/更新时间、检测间隔和每个条目的启用状态、最近 IP、结果、错误信息和时间戳。
+- ACME 账户文件、证书状态和输出文件位于配置目录下的 `acme/` 与 `certificates/`，不写入 `<runtime-dir>`；手动请求目录为 `<runtime-dir>/cert_requests/`。
 - 停用的 DNS 条目仍保留在状态文件和页面列表中，但每轮循环会直接跳过检测与同步。
-- 日志为纯文本，每行以 UTC 时间开头，级别包括 `INFO`、`WARN`、`ERROR`；不会输出凭据。日志按 `log_level` 过滤，并按 `log_max_kb` / `log_keep` 轮转，旧文件以 `.1` 等后缀保留。
+- 日志为纯文本，每行以 UTC 时间开头，级别包括 `INFO`、`WARN`、`ERROR`；不会输出凭据。日志按 `log_level` 过滤，并按 `log_max_kb` / `log_keep` 轮转，旧文件以 `.1` 等后缀保留。主循环与证书 worker 共享同一个线程安全日志器。
 - 启动时会删除旧的 `control.sock`，避免上次进程被强杀后 socket 残留导致无法启动。
 - 配置热重载会清空各条目的运行时状态并立即重新检测启用的条目；服务商记录不会被删除。
 - 当前没有单实例文件锁；请由服务管理器（插件使用 `start-stop-daemon` 或 `perp`）保证只运行一个实例。
@@ -486,7 +556,7 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 
 - 未实现 Zone 列表和记录相关的跨轮缓存；每次需要核对时都会重新调用服务商查询接口。账号域名很多或更新频繁时，建议填写可选字段 `zone` 并留意服务商限流。
 - 百度智能云目前只接入域名服务 BCD，不包含公网智能云解析 DNS。
-- Namecheap 仅支持 IPv4 `A` 记录且不支持 TTL；不支持 IPv6 或非零 TTL 的条目会在配置校验时被拒绝。
+- Namecheap 的 DDNS 模式仅支持 IPv4 `A` 记录且不支持 TTL；不支持 IPv6 或非零 TTL 的条目会在配置校验时被拒绝。证书 TXT 模式使用 Namecheap API，要求固定 IP 白名单与 BasicDNS。
 - Dynadot 与 Namecheap 使用原生动态 DNS 接口，没有记录读取能力，每次触发都会写入；Dynadot 的 TTL 按支持档位向下取整。
 - Eranet、时代互联与 Tnet.hk 的 API Key 按域名授权，没有域名枚举接口，必须填写一个根域名；无法从 FQDN 自动推断真实 Zone。
 - Eranet、时代互联与 Tnet.hk 的同名同类型多记录，以及 DNSLA、EdgeOne 等场景，可通过可选 `record_id` 指定目标；未指定且存在多条候选时会报错而不是任意选择。
@@ -495,6 +565,10 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 - Callback 不是 DNS 服务商，只发送自定义 HTTP 请求；它要求每个启用的协议族至少填写一个域名，TTL 仅作为变量传递。
 - `url` 检测和 HTTPS API 请求使用系统根证书。Zig 会读取常见的 `/etc/ssl/certs/ca-certificates.crt`；证书过期或缺失时请求会失败。
 - 未实现跳过证书校验、绑定指定出口网卡、自定义 IPv6 提取正则与 HTTP 代理。
+- 证书模块未实现 ARI（ACME Renewal Information）；续期按叶证书有效期约 1/3（最多 30 天）计算。DNS 传播采用固定 60 秒等待，不支持按服务商或任务自定义。
+- 证书任务只生成文件，不自动部署到路由器管理 HTTPS 或其它服务，不提供私钥下载、ACME 账户删除、任务删除时自动清理证书文件或自定义输出目录。
+- 公共 CA 的 CAA、域名验证可达性、EAB 申请资格、免费套餐配额与旧账户限制需由用户自行处理；私有 ACME 目录的 HTTPS 证书必须已被系统信任。
+- Namecheap 与 Dynadot 的 TXT 模式通过类型或整域写回保留其它记录；Namecheap API 需要固定 IP 白名单，Dynadot 旧 API 已计划退役，存在配额和速率限制。
 - HTTP 超时与自动重试目前是全局设置，不能按服务商单独覆盖；自动重试只作用于 GET / HEAD，写在 POST / PUT / PATCH 的请求不会自动重试。
 - 日志轮转由守护进程的下一次写入触发；插件脚本会直接向同一日志文件追加操作记录。KoolCenter 插件在每次启停/重载前会清空当前日志及轮转备份。
 - 仅支持配置版本 `1`。
@@ -510,7 +584,14 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 - Webhook 测试命令与插件 `webhook_test` 接口已在 TX-AX6000 上验证 HTTP 2xx、非 2xx、连接被拒绝、空 URL 与超时路径，测试过程不修改运行配置（超时时间由请求参数或配置决定）。
 - 立即更新日志已在 TX-AX6000 上通过真实插件 `_api` 验证：内核空闲时请求后约 1–2 秒完成，日志分别出现 `Immediate update requested` 与 `Immediate update cycle finished`，插件侧同步写入可见操作记录；现有配置校验和保持不变。
 - Webhook URL 占位符值现在进行百分号编码。单元测试覆盖中文结果与 IPv6 地址；目标机使用独立临时配置验证失败阈值达到后发送 GET，中文结果在 URL 中正确编码并收到 HTTP 200。现有 Webhook 配置经插件 `webhook_test` API 发送测试通知，返回 HTTP 200（POST）。
+- 证书模块单元测试覆盖 DER/PEM、P-256 密钥与 PKCS#8、JWK/JWS、ES256、HS256 EAB、CSR、ACME 响应头解析、EAB 账户注册请求构造、证书有效期/指纹解析，以及证书配置校验、通配符域名、EAB 掩码合并与旧客户端兼容。
+- 使用本地 Pebble ACME 服务完成端到端签发验证：账户注册、订单、DNS-01、CSR/finalize、证书链下载以及根域 + 通配符证书均成功；证书管理器测试验证了账户文件、证书/私钥/链/元数据写入、续期窗口判断和过期判断。
+- 21 家 DNS 服务商的 TXT 适配器通过模块测试与注册表完整性测试，覆盖单记录、RRset 与整域写回的精确匹配、幂等和保留其它记录逻辑；未使用真实云账号逐家验证 TXT 写入。
+- 证书 worker 通过独立进程级测试：手动请求文件可被守护进程检测并处理；`auto_renew=true` 的任务在首次自动检查时也会处理；错误状态包含可读消息与失败码，并可被状态文件/CLI 读取。
+- 页面 Playwright 回归覆盖证书标签页、空状态、CA 预设与 ZeroSSL 警告、表单校验、保存与后端 ID 分配、有效期/文件路径显示、编辑、手动申请请求和删除确认；原有 DNS、Webhook 与服务启停回归仍通过。
+- `0.4.0` 的 aarch64 内核、页面与桥接脚本已部署到 TX-AX6000（MTK 平台，aarch64）：perp 守护单实例运行，旧日志保留，启动日志出现 v0.4.0 与证书自动续期 worker；目标机 `providers` 返回 4 个 CA 预设与 21 个 TXT 服务商，`cert status` 返回空任务，未知任务请求返回 `CertificateTaskNotFound`。现有生产配置校验和不变，未在目标机创建证书任务或向公共 CA 发起签发。
 - 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
+- 证书模块尚未使用真实公共 CA（Let's Encrypt / Google Trust Services / ZeroSSL）和真实 DNS 账号完成线上签发；Pebble 验证不覆盖真实 DNS 传播、CAA、CA 配额、EAB 领取和白名单行为。
 
 ## 与 KoolCenter 插件的关系
 
@@ -518,6 +599,7 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 
 - `.asp` 配置与管理页面；
 - 通过 Shell 脚本桥接 `_api` 与 `ddnsync` CLI；
+- 证书标签页与 `cert_status` / `cert_request` 桥接命令，证书任务通过守护进程 worker 异步签发与续期；
 - `start-stop-daemon` 或 `perp` 启停与守护；
 - 开机自启与软件中心卸载。
 

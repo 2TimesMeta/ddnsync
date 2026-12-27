@@ -3,12 +3,16 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
 
 const default_base = "https://api.gcore.com";
 const default_ttl: u32 = 60;
+const txt_default_ttl: u32 = default_ttl;
+const txt_ttl_min: u32 = 1;
+const txt_ttl_max: u32 = 4294967295;
 const page_size: u64 = 1000;
 
 const Zone = struct {
@@ -290,6 +294,42 @@ fn updateRrset(
     try api.ensureSuccess(response, "update RRset");
 }
 
+/// Refuse RRsets whose routing or metadata cannot be round-tripped through the
+/// plain TTL/content update used for record updates and TXT merges.
+fn ensureMergeableRrset(
+    existing: Rrset,
+    record_type: []const u8,
+    fqdn: []const u8,
+    logger: ?*Logger,
+) !void {
+    if (isNonEmpty(existing.pickers) or isNonEmpty(existing.meta) or
+        isNonEmpty(existing.filter_set_id))
+    {
+        if (logger) |log| {
+            log.err("Gcore: RRset {s} {s} uses pickers/meta/filter_set_id; refusing to overwrite", .{
+                record_type, fqdn,
+            });
+        }
+        return error.GcoreAdvancedRrsetUnsupported;
+    }
+    for (existing.resource_records) |record| {
+        if (isNonEmpty(record.meta)) {
+            if (logger) |log| {
+                log.err("Gcore: RRset {s} {s} has record-level meta; refusing to overwrite", .{
+                    record_type, fqdn,
+                });
+            }
+            return error.GcoreAdvancedRrsetUnsupported;
+        }
+        if (!record.enabled) {
+            if (logger) |log| {
+                log.err("Gcore: RRset {s} {s} contains disabled records", .{ record_type, fqdn });
+            }
+            return error.GcoreRecordDisabled;
+        }
+    }
+}
+
 fn setRecord(
     api: *Api,
     alloc: Allocator,
@@ -328,32 +368,7 @@ fn updateExisting(
     existing: Rrset,
     logger: ?*Logger,
 ) !SetResult {
-    if (isNonEmpty(existing.pickers) or isNonEmpty(existing.meta) or
-        isNonEmpty(existing.filter_set_id))
-    {
-        if (logger) |log| {
-            log.err("Gcore: RRset {s} {s} uses pickers/meta/filter_set_id; refusing to overwrite", .{
-                record_type, fqdn,
-            });
-        }
-        return error.GcoreAdvancedRrsetUnsupported;
-    }
-    for (existing.resource_records) |record| {
-        if (isNonEmpty(record.meta)) {
-            if (logger) |log| {
-                log.err("Gcore: RRset {s} {s} has record-level meta; refusing to overwrite", .{
-                    record_type, fqdn,
-                });
-            }
-            return error.GcoreAdvancedRrsetUnsupported;
-        }
-        if (!record.enabled) {
-            if (logger) |log| {
-                log.err("Gcore: RRset {s} {s} contains disabled records", .{ record_type, fqdn });
-            }
-            return error.GcoreRecordDisabled;
-        }
-    }
+    try ensureMergeableRrset(existing, record_type, fqdn, logger);
     const ttl = if (entry_ttl > 0) entry_ttl else (existing.ttl orelse default_ttl);
     if (existing.resource_records.len == 1) {
         const record = existing.resource_records[0];
@@ -438,6 +453,249 @@ pub fn updateFamily(
     return outcome;
 }
 
+const TxtRrsetBody = struct {
+    ttl: u32,
+    resource_records: []const ResourceRecord,
+};
+
+const TxtRemoval = struct {
+    records: []ResourceRecord,
+    removed: usize,
+};
+
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return txt_default_ttl;
+    return @min(@max(ttl, txt_ttl_min), txt_ttl_max);
+}
+
+/// Keep the RRset TTL when merging a TXT value so other values in the same
+/// RRset stay unaffected.
+fn txtRrsetTtl(request_ttl: u32, existing: ?Rrset) u32 {
+    if (existing) |rrset| {
+        if (rrset.ttl) |ttl| {
+            if (ttl > 0) return ttl;
+        }
+    }
+    return effectiveTxtTtl(request_ttl);
+}
+
+fn txtRdataMatches(rdata: []const []const u8, value: []const u8) bool {
+    if (rdata.len == 0) return false;
+    var offset: usize = 0;
+    for (rdata) |raw| {
+        const part = txt.normalizeTxtContent(raw);
+        if (part.len > value.len - offset) return false;
+        if (!std.mem.eql(u8, part, value[offset .. offset + part.len])) return false;
+        offset += part.len;
+    }
+    return offset == value.len;
+}
+
+fn txtResourceRecordMatches(record: ResourceRecord, value: []const u8) bool {
+    return txtRdataMatches(record.content, value);
+}
+
+fn rrsetHasTxtValue(rrset: Rrset, value: []const u8) bool {
+    for (rrset.resource_records) |record| {
+        if (record.enabled and txtResourceRecordMatches(record, value)) return true;
+    }
+    return false;
+}
+
+fn newTxtResourceRecord(alloc: Allocator, value: []const u8) !ResourceRecord {
+    const content = try alloc.dupe([]const u8, &.{value});
+    return .{ .content = content, .enabled = true };
+}
+
+fn appendTxtResourceRecord(
+    alloc: Allocator,
+    existing: []const ResourceRecord,
+    value: []const u8,
+) ![]ResourceRecord {
+    var records: std.ArrayList(ResourceRecord) = .empty;
+    try records.appendSlice(alloc, existing);
+    try records.append(alloc, try newTxtResourceRecord(alloc, value));
+    return records.toOwnedSlice(alloc);
+}
+
+fn removeTxtResourceRecords(
+    alloc: Allocator,
+    existing: []const ResourceRecord,
+    value: []const u8,
+) !TxtRemoval {
+    var records: std.ArrayList(ResourceRecord) = .empty;
+    var removed: usize = 0;
+    for (existing) |record| {
+        if (txtResourceRecordMatches(record, value)) {
+            removed += 1;
+            continue;
+        }
+        try records.append(alloc, record);
+    }
+    return .{
+        .records = try records.toOwnedSlice(alloc),
+        .removed = removed,
+    };
+}
+
+fn buildTxtRrsetBody(
+    alloc: Allocator,
+    ttl: u32,
+    records: []const ResourceRecord,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, TxtRrsetBody{
+        .ttl = ttl,
+        .resource_records = records,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn createTxtRrset(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    fqdn: []const u8,
+    ttl: u32,
+    records: []const ResourceRecord,
+) !void {
+    const path = try encodedRecordPath(alloc, zone, fqdn, "TXT");
+    const body = try buildTxtRrsetBody(alloc, ttl, records);
+    const response = try api.send(.POST, path, body);
+    if (response.status == 409) return error.GcoreConflict;
+    try api.ensureSuccess(response, "create TXT RRset");
+}
+
+fn updateTxtRrset(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    fqdn: []const u8,
+    ttl: u32,
+    records: []const ResourceRecord,
+) !void {
+    const path = try encodedRecordPath(alloc, zone, fqdn, "TXT");
+    const body = try buildTxtRrsetBody(alloc, ttl, records);
+    const response = try api.send(.PUT, path, body);
+    try api.ensureSuccess(response, "update TXT RRset");
+}
+
+fn deleteTxtRrset(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    fqdn: []const u8,
+) !void {
+    const path = try encodedRecordPath(alloc, zone, fqdn, "TXT");
+    const response = try api.send(.DELETE, path, null);
+    try api.ensureSuccess(response, "delete TXT RRset");
+}
+
+fn resolveTxtZone(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+    logger: ?*Logger,
+) !ZoneRef {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const zones = if (configured_zone == null) try listZones(api, alloc) else &.{};
+    return selectZone(alloc, fqdn, configured_zone, zones, logger);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const zone = try resolveTxtZone(&api, alloc, context.entry, fqdn, context.logger);
+
+    if (try getRrset(&api, alloc, zone.name, fqdn, "TXT")) |existing| {
+        if (rrsetHasTxtValue(existing, request.value)) return .unchanged;
+        try ensureMergeableRrset(existing, "TXT", fqdn, context.logger);
+        const records = try appendTxtResourceRecord(alloc, existing.resource_records, request.value);
+        try updateTxtRrset(
+            &api,
+            alloc,
+            zone.name,
+            fqdn,
+            txtRrsetTtl(request.ttl_seconds, existing),
+            records,
+        );
+        if (context.logger) |log| {
+            log.info("Gcore: updated TXT {s}", .{fqdn});
+        }
+        return .created;
+    }
+
+    const records = try appendTxtResourceRecord(alloc, &.{}, request.value);
+    const ttl = effectiveTxtTtl(request.ttl_seconds);
+    createTxtRrset(&api, alloc, zone.name, fqdn, ttl, records) catch |err| {
+        if (err != error.GcoreConflict) return err;
+        const raced = (try getRrset(&api, alloc, zone.name, fqdn, "TXT")) orelse
+            return error.GcoreConflict;
+        if (rrsetHasTxtValue(raced, request.value)) return .unchanged;
+        try ensureMergeableRrset(raced, "TXT", fqdn, context.logger);
+        const merged = try appendTxtResourceRecord(alloc, raced.resource_records, request.value);
+        try updateTxtRrset(
+            &api,
+            alloc,
+            zone.name,
+            fqdn,
+            txtRrsetTtl(request.ttl_seconds, raced),
+            merged,
+        );
+    };
+    if (context.logger) |log| {
+        log.info("Gcore: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const zone = try resolveTxtZone(&api, alloc, context.entry, fqdn, context.logger);
+    const existing = (try getRrset(&api, alloc, zone.name, fqdn, "TXT")) orelse return .missing;
+
+    const removal = try removeTxtResourceRecords(alloc, existing.resource_records, request.value);
+    if (removal.removed == 0) return .missing;
+    try ensureMergeableRrset(existing, "TXT", fqdn, context.logger);
+
+    if (removal.records.len == 0) {
+        try deleteTxtRrset(&api, alloc, zone.name, fqdn);
+    } else {
+        try updateTxtRrset(
+            &api,
+            alloc,
+            zone.name,
+            fqdn,
+            txtRrsetTtl(request.ttl_seconds, existing),
+            removal.records,
+        );
+    }
+    if (context.logger) |log| {
+        log.info("Gcore: deleted TXT {s}", .{fqdn});
+    }
+    return .deleted;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "gcore",
+    .cap = .{
+        .mode = .rrset,
+        .supports_ttl = true,
+        .ttl_min = txt_ttl_min,
+        .ttl_max = txt_ttl_max,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "Gcore value emptiness and comparison" {
     try std.testing.expect(!isNonEmpty(null));
     try std.testing.expect(!isNonEmpty(.null));
@@ -446,4 +704,92 @@ test "Gcore value emptiness and comparison" {
     try std.testing.expect(isNonEmpty(.{ .integer = 1 }));
     try std.testing.expect(!isNonEmpty(.{ .integer = 0 }));
     try std.testing.expect(ipEqual("2001:db8::1", "2001:DB8::1"));
+}
+
+test "Gcore TXT capabilities and TTL fallback" {
+    try std.testing.expectEqualStrings("gcore", txt_ops.provider);
+    try std.testing.expectEqual(txt.TxtMode.rrset, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 4294967295), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 60), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 4294967295), effectiveTxtTtl(4294967295));
+    try std.testing.expectEqual(@as(u32, 7200), txtRrsetTtl(600, .{ .ttl = 7200 }));
+    try std.testing.expectEqual(@as(u32, 600), txtRrsetTtl(600, null));
+}
+
+test "Gcore TXT matching handles quotes and split content" {
+    try std.testing.expect(txtRdataMatches(&.{"token-a"}, "token-a"));
+    try std.testing.expect(txtRdataMatches(&.{"\"token-a\""}, "token-a"));
+    try std.testing.expect(txtRdataMatches(&.{ "part-", "a" }, "part-a"));
+    try std.testing.expect(!txtRdataMatches(&.{ "token-a", "token-b" }, "token-a"));
+    try std.testing.expect(!txtRdataMatches(&.{}, "token-a"));
+    try std.testing.expect(!txtRdataMatches(&.{"token-a"}, "token-b"));
+}
+
+test "Gcore TXT merge preserves other records and metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const meta = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"weight\":10}", .{});
+    const existing = [_]ResourceRecord{
+        .{ .content = &.{"token-a"}, .meta = meta },
+        .{ .content = &.{"token-b"} },
+    };
+    const merged = try appendTxtResourceRecord(alloc, &existing, "token-c");
+    try std.testing.expectEqual(@as(usize, 3), merged.len);
+    try std.testing.expect(merged[0].meta != null);
+    try std.testing.expectEqualStrings("token-a", merged[0].content[0]);
+    try std.testing.expectEqualStrings("token-b", merged[1].content[0]);
+    try std.testing.expect(txtResourceRecordMatches(merged[2], "token-c"));
+
+    const removal = try removeTxtResourceRecords(alloc, merged, "token-b");
+    try std.testing.expectEqual(@as(usize, 1), removal.removed);
+    try std.testing.expectEqual(@as(usize, 2), removal.records.len);
+    try std.testing.expect(removal.records[0].meta != null);
+    try std.testing.expectEqualStrings("token-c", removal.records[1].content[0]);
+
+    const quoted = [_]ResourceRecord{.{ .content = &.{"\"token-a\""} }};
+    const removal2 = try removeTxtResourceRecords(alloc, &quoted, "token-a");
+    try std.testing.expectEqual(@as(usize, 1), removal2.removed);
+    try std.testing.expectEqual(@as(usize, 0), removal2.records.len);
+
+    const body = try buildTxtRrsetBody(alloc, 60, merged);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"weight\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"meta\":null") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"enabled\":true") != null);
+
+    const rrset = Rrset{ .ttl = 60, .resource_records = merged };
+    try std.testing.expect(rrsetHasTxtValue(rrset, "token-c"));
+    try std.testing.expect(!rrsetHasTxtValue(rrset, "missing-token"));
+}
+
+test "Gcore TXT refuses advanced RRsets" {
+    const advanced = Rrset{
+        .ttl = 60,
+        .meta = .{ .string = "failover" },
+        .resource_records = &.{.{ .content = &.{"token-a"} }},
+    };
+    try std.testing.expectError(
+        error.GcoreAdvancedRrsetUnsupported,
+        ensureMergeableRrset(advanced, "TXT", "_acme-challenge.example.com", null),
+    );
+    const with_record_meta = Rrset{
+        .ttl = 60,
+        .resource_records = &.{.{ .content = &.{"token-a"}, .meta = .{ .string = "x" } }},
+    };
+    try std.testing.expectError(
+        error.GcoreAdvancedRrsetUnsupported,
+        ensureMergeableRrset(with_record_meta, "TXT", "_acme-challenge.example.com", null),
+    );
+    const disabled = Rrset{
+        .ttl = 60,
+        .resource_records = &.{.{ .content = &.{"token-a"}, .enabled = false }},
+    };
+    try std.testing.expectError(
+        error.GcoreRecordDisabled,
+        ensureMergeableRrset(disabled, "TXT", "_acme-challenge.example.com", null),
+    );
+    try std.testing.expect(!rrsetHasTxtValue(disabled, "token-a"));
 }

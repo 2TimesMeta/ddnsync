@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+- 修复 IP 变化时 `last_ip` 在常驻 arena 中逐次累积导致守护进程常驻内存持续增长的问题；运行时状态改存于内联固定缓冲区，不再为每次地址变化分配堆内存。
+- 新增仅基于 ACME DNS-01 的证书自动申请/续期功能：内置 Zig 实现的 DER/PEM、P-256、JWK/JWS、PKCS#8、CSR、EAB、账户、订单、挑战轮询、finalize 与证书链解析，不依赖外部 ACME 客户端运行时。
+- 新增 `certificates` 配置与证书管理器：支持通配符域名、按证书有效期三分之一（最多 30 天）确定续期窗口、首次自动申请、失败 6 小时退避、账户密钥与证书文件隔离存储、EAB 掩码合并和旧配置兼容。
+- 内置 Let's Encrypt、Google Trust Services（EAB）、ZeroSSL（兼容）与自定义 ACME 目录预设；支持 staging、profile 和 EAB。只输出证书文件，不修改路由器管理 HTTPS 或系统已有证书。
+- 为除 Callback 外的 21 家 DNS 服务商实现 TXT 挑战记录管理，支持单记录、RRset 与整域写回模式，清理时仅删除精确匹配的值并保留同名其它 TXT 与记录元数据。
+- Namecheap 与 Dynadot 新增证书 TXT 用 API 凭据模式（`api_user`/`api_key`/`user_name`/`client_ip`/`sld`/`tld` 与 `api_key`），原有动态 DNS 凭据继续用于 A/AAAA 更新。
+- 新增后台证书 worker：启动约 30 秒后检查、每小时巡检、通过 `<runtime-dir>/cert_requests/` 接收手动请求，并写入 `<config-dir>/acme/status.json`；证书 / 私钥 / 链 / 元数据输出到 `<config-dir>/certificates/<task-id>/`。
+- 新增 CLI `cert status`、`cert request`、`cert issue`；`providers` 返回 `ca_presets` 与 `txt_providers`；`config get`/`config set` 对 EAB HMAC 密钥执行掩码与合并。
+- DNS 条目允许两个协议族都关闭，以便仅用于证书 TXT 或凭据保存；启用协议族的 Namecheap/Dynadot 条目仍要求对应的动态 DNS 凭据。
+- 修复 HTTP 客户端在 HEAD、204、304 等无响应体场景下的读取与连接复用问题，使 ACME 请求兼容标准响应。
+- 补充 ACME、证书配置、EAB、证书管理器与证书 worker 测试；使用本地 Pebble 完成根域与通配符证书的完整签发，并验证了本地 Linux 进程级的手动请求与自动检查路径。
+- 0.4.0 的 aarch64 内核、证书页面与桥接脚本已部署到 TX-AX6000；perp 守护单实例运行，旧日志保留，现有生产配置校验和不变；未在目标机创建证书任务或向公共 CA 发起签发。
+
 ## 0.3.0
 
 - 新增 deSEC、Porkbun、NameSilo、GoDaddy、IBM NS1 Connect、Dynadot、雨云、Eranet、Namecheap、DNSLA、Gcore DNS、腾讯云 EdgeOne、时代互联（Now.cn）、阿里云 ESA、Tnet.hk 与自定义 Callback，共支持 22 家服务商。

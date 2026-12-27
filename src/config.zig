@@ -3,12 +3,13 @@ const Allocator = std.mem.Allocator;
 const http = @import("http.zig");
 const logger = @import("logger.zig");
 const provider_meta = @import("provider_meta.zig");
+const cert_ca = @import("cert_ca.zig");
 const util = @import("util.zig");
 
 pub const sentinel_secret = provider_meta.secret_mask;
 
 pub const default_json =
-    "{\"version\":1,\"interval_secs\":300,\"cache_times\":5,\"dns\":[]," ++
+    "{\"version\":1,\"interval_secs\":300,\"cache_times\":5,\"dns\":[],\"certificates\":[]," ++
     "\"http_timeout_secs\":20,\"http_retries\":1," ++
     "\"log_level\":\"info\",\"log_max_kb\":512,\"log_keep\":2," ++
     "\"webhook\":{\"url\":\"\",\"body\":\"\",\"headers\":{},\"method\":\"auto\"," ++
@@ -25,7 +26,25 @@ pub const Config = struct {
     log_max_kb: u32 = logger.default_max_kb,
     log_keep: u32 = logger.default_keep,
     dns: []DnsEntry = &.{},
+    certificates: []CertificateTask = &.{},
     webhook: Webhook = .{},
+};
+
+pub const CertificateTask = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    enabled: bool = true,
+    auto_renew: bool = true,
+    ca: []const u8 = "letsencrypt",
+    staging: bool = false,
+    directory_url: []const u8 = "",
+    email: []const u8 = "",
+    eab_kid: []const u8 = "",
+    eab_hmac_key: []const u8 = "",
+    terms_of_service_agreed: bool = false,
+    profile: []const u8 = "",
+    dns_entry_id: []const u8 = "",
+    domains: []const []const u8 = &.{},
 };
 
 pub const DnsEntry = struct {
@@ -110,12 +129,85 @@ pub fn validate(cfg: *const Config) !void {
         }
         try validateIpConfig(entry.ipv4);
         try validateIpConfig(entry.ipv6);
-        if (entry.enabled and !entry.ipv4.enable and !entry.ipv6.enable) {
-            return error.NoIpFamilyEnabled;
+        if (entry.enabled and (entry.ipv4.enable or entry.ipv6.enable)) {
+            switch (entry.credentials) {
+                .object => |creds| try provider_meta.validateDdnsCredentials(entry.provider, creds),
+                else => return error.InvalidCredentials,
+            }
+        }
+    }
+
+    for (cfg.certificates, 0..) |cert, index| {
+        if (cert.id.len == 0) return error.MissingCertificateId;
+        if (!isSafeCertificateId(cert.id)) return error.InvalidCertificateId;
+        for (cfg.certificates[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.id, cert.id)) return error.DuplicateCertificateId;
+        }
+
+        const preset = cert_ca.find(cert.ca) orelse return error.InvalidCertificateCa;
+        if (cert.staging and preset.staging_url.len == 0 and preset.production_url.len > 0) {
+            return error.CertificateStagingUnsupported;
+        }
+        const directory_url = cert_ca.resolveDirectoryUrl(preset, cert.staging, cert.directory_url);
+        if (!isHttpsUrl(directory_url)) return error.InvalidAcmeDirectory;
+
+        var referenced_entry: ?*const DnsEntry = null;
+        for (cfg.dns) |*entry| {
+            if (std.mem.eql(u8, entry.id, cert.dns_entry_id)) {
+                referenced_entry = entry;
+                break;
+            }
+        }
+        const dns_entry = referenced_entry orelse return error.MissingDnsEntry;
+        if (std.mem.eql(u8, dns_entry.provider, "callback")) return error.CertificateProviderUnsupported;
+        switch (dns_entry.credentials) {
+            .object => |creds| try provider_meta.validateTxtCredentials(dns_entry.provider, creds),
+            else => return error.InvalidCredentials,
+        }
+
+        if (cert.domains.len == 0) return error.MissingCertificateDomains;
+        for (cert.domains, 0..) |domain, domain_index| {
+            validateCertificateDomain(domain) catch return error.InvalidCertificateDomain;
+            for (cert.domains[0..domain_index]) |previous| {
+                if (std.ascii.eqlIgnoreCase(previous, domain)) return error.DuplicateCertificateDomain;
+            }
+        }
+        if ((cert.eab_kid.len == 0) != (cert.eab_hmac_key.len == 0)) {
+            return error.InvalidCertificateEab;
+        }
+        if (cert.email.len > 0) {
+            if (std.mem.indexOfScalar(u8, cert.email, '@') == null) return error.InvalidCertificateEmail;
+            for (cert.email) |ch| {
+                if (std.ascii.isWhitespace(ch)) return error.InvalidCertificateEmail;
+            }
         }
     }
 
     try validateWebhook(&cfg.webhook);
+}
+
+fn validateCertificateDomain(domain: []const u8) !void {
+    if (domain.len == 0 or domain.len > 253) return error.InvalidCertificateDomain;
+    var base = domain;
+    if (std.mem.startsWith(u8, base, "*.")) {
+        base = base[2..];
+    }
+    if (std.mem.indexOfScalar(u8, base, '*') != null) return error.InvalidCertificateDomain;
+    validateDomain(base) catch return error.InvalidCertificateDomain;
+}
+
+fn isSafeCertificateId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return false;
+    }
+    return true;
+}
+
+fn isHttpsUrl(url: []const u8) bool {
+    if (!std.mem.startsWith(u8, url, "https://")) return false;
+    const rest = url[8..];
+    return rest.len > 0 and rest[0] != '/';
 }
 
 fn validateIpConfig(cfg: IpConfig) !void {
@@ -255,6 +347,22 @@ pub fn maskConfig(alloc: Allocator, raw: []const u8) ![]u8 {
         }
     }
 
+    if (root_obj.getPtr("certificates")) |certificates_value| {
+        if (asArray(certificates_value)) |certificates| {
+            for (certificates.items) |*certificate_value| {
+                const certificate = asObject(certificate_value) orelse continue;
+                if (certificate.getPtr("eab_hmac_key")) |secret_value| {
+                    switch (secret_value.*) {
+                        .string => |s| {
+                            if (s.len > 0) secret_value.* = .{ .string = sentinel_secret };
+                        },
+                        else => {},
+                    }
+                }
+            }
+        }
+    }
+
     return std.json.Stringify.valueAlloc(alloc, root_value, .{});
 }
 
@@ -343,6 +451,12 @@ pub fn prepareConfigForSave(
         }) catch null;
     }
 
+    var old_root_obj: ?*std.json.ObjectMap = null;
+    if (existing_root) |*root_value| {
+        if (asObject(root_value)) |obj| old_root_obj = obj;
+    }
+    try prepareCertificatesForSave(alloc, incoming_obj, old_root_obj, now, pid);
+
     const incoming_dns_value = incoming_obj.getPtr("dns") orelse {
         return std.json.Stringify.valueAlloc(alloc, incoming_root, .{});
     };
@@ -423,6 +537,84 @@ pub fn prepareConfigForSave(
     return std.json.Stringify.valueAlloc(alloc, incoming_root, .{});
 }
 
+fn prepareCertificatesForSave(
+    alloc: Allocator,
+    incoming_obj: *std.json.ObjectMap,
+    existing_obj: ?*std.json.ObjectMap,
+    now: i64,
+    pid: u32,
+) !void {
+    if (incoming_obj.getPtr("certificates") == null) {
+        // Older pages may not know about certificate tasks yet. Preserve them
+        // instead of silently deleting every task on save.
+        if (existing_obj) |old_obj| {
+            if (old_obj.get("certificates")) |old_certificates| {
+                try incoming_obj.put(alloc, "certificates", old_certificates);
+            }
+        }
+        return;
+    }
+
+    const certificates_value = incoming_obj.getPtr("certificates") orelse return;
+    const incoming_certificates = asArray(certificates_value) orelse return;
+    var existing_certificates: ?*std.json.Array = null;
+    if (existing_obj) |old_obj| {
+        if (old_obj.getPtr("certificates")) |old_value| {
+            existing_certificates = asArray(old_value);
+        }
+    }
+
+    for (incoming_certificates.items, 0..) |*task_value, index| {
+        const task = asObject(task_value) orelse continue;
+        var task_id = objectGetString(task, "id") orelse "";
+        if (task_id.len == 0) {
+            task_id = try generateId(alloc, incoming_certificates, now, pid, @intCast(index));
+            try task.put(alloc, "id", .{ .string = task_id });
+        }
+
+        var existing_secret: ?std.json.Value = null;
+        var has_existing = false;
+        if (existing_certificates) |old_certificates| {
+            if (findEntryById(old_certificates, task_id)) |old_value| {
+                has_existing = true;
+                var copy = old_value.*;
+                if (asObject(&copy)) |old_task| {
+                    if (old_task.get("eab_hmac_key")) |secret| existing_secret = secret;
+                }
+            }
+        }
+
+        if (task.getPtr("eab_hmac_key")) |incoming_value| {
+            const keep_existing = switch (incoming_value.*) {
+                .string => |s| std.mem.eql(u8, s, sentinel_secret),
+                else => false,
+            };
+            if (keep_existing) {
+                if (existing_secret) |old| {
+                    incoming_value.* = old;
+                } else {
+                    incoming_value.* = .{ .string = "" };
+                }
+            }
+        } else if (existing_secret) |old| {
+            try task.put(alloc, "eab_hmac_key", old);
+        }
+
+        if (!has_existing) {
+            if (task.getPtr("eab_hmac_key")) |incoming_value| {
+                switch (incoming_value.*) {
+                    .string => |s| {
+                        if (std.mem.eql(u8, s, sentinel_secret)) {
+                            incoming_value.* = .{ .string = "" };
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+}
+
 test "default config parses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -434,6 +626,7 @@ test "default config parses" {
     try std.testing.expectEqual(@as(u32, 512), cfg.log_max_kb);
     try std.testing.expectEqual(@as(u32, 2), cfg.log_keep);
     try std.testing.expectEqual(@as(usize, 0), cfg.dns.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.certificates.len);
     try std.testing.expectEqualStrings("auto", cfg.webhook.method);
     try std.testing.expectEqual(@as(u32, 3), cfg.webhook.failure_threshold);
     try std.testing.expectEqual(@as(u32, 0), cfg.webhook.retry_count);
@@ -484,13 +677,11 @@ test "legacy and paused entries use enabled default" {
     );
     try std.testing.expect(!paused.dns[0].enabled);
 
-    try std.testing.expectError(
-        error.NoIpFamilyEnabled,
-        parseConfig(
-            alloc,
-            "{\"version\":1,\"interval_secs\":300,\"cache_times\":5,\"dns\":[{\"id\":\"abc\",\"enabled\":true,\"provider\":\"cloudflare\",\"credentials\":{\"api_token\":\"t\"},\"ipv4\":{\"enable\":false},\"ipv6\":{\"enable\":false},\"ttl\":0}],\"webhook\":{\"url\":\"\",\"body\":\"\",\"headers\":{}}}",
-        ),
+    const no_family = try parseConfig(
+        alloc,
+        "{\"version\":1,\"interval_secs\":300,\"cache_times\":5,\"dns\":[{\"id\":\"abc\",\"enabled\":true,\"provider\":\"cloudflare\",\"credentials\":{\"api_token\":\"t\"},\"ipv4\":{\"enable\":false},\"ipv6\":{\"enable\":false},\"ttl\":0}],\"webhook\":{\"url\":\"\",\"body\":\"\",\"headers\":{}}}",
     );
+    try std.testing.expect(no_family.dns[0].enabled);
 }
 
 test "reliability settings validate ranges" {
@@ -572,4 +763,174 @@ test "webhook test payload parses and validates" {
         error.InvalidWebhookHeaders,
         parseWebhook(alloc, "{\"url\":\"https://example.com\",\"headers\":{\"X-Test\":1}}"),
     );
+}
+
+test "certificate config validates wildcard domains, masks EAB and preserves it on save" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const raw =
+        \\{"version":1,"interval_secs":300,"cache_times":5,
+        \\ "dns":[{"id":"dns1","enabled":true,"provider":"cloudflare",
+        \\  "credentials":{"api_token":"provider-secret","email":"","api_key":"","zone_id":""},
+        \\  "ipv4":{"enable":false},"ipv6":{"enable":false},"ttl":0}],
+        \\ "certificates":[{"id":"cert1","name":"wild","enabled":true,"auto_renew":true,
+        \\  "ca":"google-trust-services","staging":false,"directory_url":"","email":"ops@example.com",
+        \\  "eab_kid":"kid1","eab_hmac_key":"eab-secret","terms_of_service_agreed":true,
+        \\  "profile":"","dns_entry_id":"dns1","domains":["example.com","*.example.com"]}]}
+    ;
+
+    const cfg = try parseConfig(alloc, raw);
+    try std.testing.expectEqual(@as(usize, 1), cfg.certificates.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.certificates[0].domains.len);
+    try std.testing.expectEqualStrings("google-trust-services", cfg.certificates[0].ca);
+
+    const masked = try maskConfig(alloc, raw);
+    try std.testing.expect(std.mem.indexOf(u8, masked, "eab-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, masked, "provider-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, masked, sentinel_secret) != null);
+
+    const merged = try prepareConfigForSave(alloc, masked, raw, 1234, 1);
+    const reparsed = try parseConfig(alloc, merged);
+    try std.testing.expectEqualStrings("eab-secret", reparsed.certificates[0].eab_hmac_key);
+    try std.testing.expectEqualStrings("provider-secret", reparsed.dns[0].credentials.object.get("api_token").?.string);
+}
+
+test "certificate credentials validate provider-specific TXT modes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cert_fragment =
+        \\"certificates":[{"id":"c1","ca":"letsencrypt","terms_of_service_agreed":true,
+        \\ "dns_entry_id":"dns1","domains":["example.com"]}]
+    ;
+
+    const namecheap_api_only = try std.fmt.allocPrint(alloc,
+        \\{{"version":1,"dns":[{{"id":"dns1","provider":"namecheap",
+        \\ "credentials":{{"api_user":"u","api_key":"k","user_name":"n","client_ip":"203.0.113.7","zone":"example.com"}},
+        \\ "ipv4":{{"enable":false}},"ipv6":{{"enable":false}}}}],{s}}}
+    , .{cert_fragment});
+    const api_cfg = try parseConfig(alloc, namecheap_api_only);
+    try std.testing.expectEqual(@as(usize, 1), api_cfg.certificates.len);
+
+    const namecheap_ddns_only = try std.fmt.allocPrint(alloc,
+        \\{{"version":1,"dns":[{{"id":"dns1","provider":"namecheap",
+        \\ "credentials":{{"ddns_password":"p","zone":"example.com"}},
+        \\ "ipv4":{{"enable":true,"get":"interface","interface":"ppp0","domains":["example.com"]}},
+        \\ "ipv6":{{"enable":false}}}}],{s}}}
+    , .{cert_fragment});
+    try std.testing.expectError(
+        error.NamecheapApiCredentialsRequired,
+        parseConfig(alloc, namecheap_ddns_only),
+    );
+
+    const namecheap_ddns_missing = try std.fmt.allocPrint(alloc,
+        \\{{"version":1,"dns":[{{"id":"dns1","provider":"namecheap",
+        \\ "credentials":{{"api_user":"u","api_key":"k","user_name":"n","client_ip":"203.0.113.7","zone":"example.com"}},
+        \\ "ipv4":{{"enable":true,"get":"interface","interface":"ppp0","domains":["example.com"]}},
+        \\ "ipv6":{{"enable":false}}}}]}}
+    , .{});
+    try std.testing.expectError(error.NamecheapCredentialsRequired, parseConfig(alloc, namecheap_ddns_missing));
+
+    const dynadot_api_only = try std.fmt.allocPrint(alloc,
+        \\{{"version":1,"dns":[{{"id":"dns1","provider":"dynadot",
+        \\ "credentials":{{"api_key":"k","zone":"example.com"}},
+        \\ "ipv4":{{"enable":false}},"ipv6":{{"enable":false}}}}],{s}}}
+    , .{cert_fragment});
+    _ = try parseConfig(alloc, dynadot_api_only);
+
+    const dynadot_ddns_only = try std.fmt.allocPrint(alloc,
+        \\{{"version":1,"dns":[{{"id":"dns1","provider":"dynadot",
+        \\ "credentials":{{"ddns_password":"p","zone":"example.com"}},
+        \\ "ipv4":{{"enable":false}},"ipv6":{{"enable":false}}}}],{s}}}
+    , .{cert_fragment});
+    try std.testing.expectError(error.DynadotApiKeyRequired, parseConfig(alloc, dynadot_ddns_only));
+
+    const callback_cert = try std.fmt.allocPrint(alloc,
+        \\{{"version":1,"dns":[{{"id":"dns1","provider":"callback",
+        \\ "credentials":{{"url":"https://example.com/hook"}},
+        \\ "ipv4":{{"enable":false}},"ipv6":{{"enable":false}}}}],{s}}}
+    , .{cert_fragment});
+    try std.testing.expectError(
+        error.CertificateProviderUnsupported,
+        parseConfig(alloc, callback_cert),
+    );
+}
+
+test "certificate config rejects unknown CA and missing DNS references" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const base =
+        \\{"version":1,"dns":[{"id":"dns1","provider":"cloudflare",
+        \\ "credentials":{"api_token":"t"},"ipv4":{"enable":false},"ipv6":{"enable":false}}],
+        \\ "certificates":[{"id":"c1","ca":
+    ;
+    const missing_reference = try std.fmt.allocPrint(alloc,
+        \\{s}"letsencrypt","terms_of_service_agreed":true,"dns_entry_id":"missing",
+        \\ "domains":["example.com"]}}]}}
+    , .{base});
+    try std.testing.expectError(error.MissingDnsEntry, parseConfig(alloc, missing_reference));
+
+    const unknown_ca = try std.fmt.allocPrint(alloc,
+        \\{s}"not-a-ca","terms_of_service_agreed":true,"dns_entry_id":"dns1",
+        \\ "domains":["example.com"]}}]}}
+    , .{base});
+    try std.testing.expectError(error.InvalidCertificateCa, parseConfig(alloc, unknown_ca));
+}
+
+test "old clients keep certificate tasks and new masked EAB secrets are cleared" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const existing =
+        \\{"version":1,"interval_secs":300,"cache_times":5,
+        \\ "dns":[{"id":"dns1","provider":"cloudflare","credentials":{"api_token":"tok"},
+        \\  "ipv4":{"enable":false},"ipv6":{"enable":false}}],
+        \\ "certificates":[{"id":"cert1","name":"old","ca":"letsencrypt",
+        \\  "terms_of_service_agreed":true,"dns_entry_id":"dns1","domains":["example.com"],
+        \\  "eab_kid":"kid1","eab_hmac_key":"old-secret"}]}
+    ;
+    const incoming_without_certificates =
+        \\{"version":1,"interval_secs":300,"cache_times":5,
+        \\ "dns":[{"id":"dns1","provider":"cloudflare","credentials":{"api_token":"********"},
+        \\  "ipv4":{"enable":false},"ipv6":{"enable":false}}]}
+    ;
+
+    const merged = try prepareConfigForSave(alloc, incoming_without_certificates, existing, 0, 1);
+    const preserved = try parseConfig(alloc, merged);
+    try std.testing.expectEqual(@as(usize, 1), preserved.certificates.len);
+    try std.testing.expectEqualStrings("old-secret", preserved.certificates[0].eab_hmac_key);
+
+    const incoming_with_new_task =
+        \\{"version":1,"interval_secs":300,"cache_times":5,
+        \\ "dns":[{"id":"dns1","provider":"cloudflare","credentials":{"api_token":"********"},
+        \\  "ipv4":{"enable":false},"ipv6":{"enable":false}}],
+        \\ "certificates":[
+        \\  {"id":"cert1","name":"old","ca":"letsencrypt","terms_of_service_agreed":true,
+        \\   "dns_entry_id":"dns1","domains":["example.com"],
+        \\   "eab_kid":"kid1","eab_hmac_key":"********"},
+        \\  {"name":"new","ca":"letsencrypt","terms_of_service_agreed":true,
+        \\   "dns_entry_id":"dns1","domains":["new.example.com"],
+        \\   "eab_kid":"","eab_hmac_key":"********"}
+        \\ ]}
+    ;
+    const merged_new = try prepareConfigForSave(alloc, incoming_with_new_task, existing, 0, 1);
+    const cfg_new = try parseConfig(alloc, merged_new);
+    try std.testing.expectEqual(@as(usize, 2), cfg_new.certificates.len);
+
+    var kept_existing = false;
+    var cleared_new = false;
+    for (cfg_new.certificates) |cert| {
+        if (std.mem.eql(u8, cert.id, "cert1")) {
+            try std.testing.expectEqualStrings("old-secret", cert.eab_hmac_key);
+            kept_existing = true;
+        } else {
+            try std.testing.expect(cert.id.len > 0);
+            try std.testing.expectEqualStrings("", cert.eab_hmac_key);
+            cleared_new = true;
+        }
+    }
+    try std.testing.expect(kept_existing);
+    try std.testing.expect(cleared_new);
 }

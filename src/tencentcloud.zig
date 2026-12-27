@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const util = @import("util.zig");
 const version = @import("version.zig").version;
@@ -14,6 +15,10 @@ const api_version = "2021-03-23";
 const content_type = "application/json; charset=utf-8";
 const signed_headers = "content-type;host;x-tc-action";
 const default_line = "默认";
+const txt_default_ttl: u32 = 600;
+const txt_ttl_min: u32 = 1;
+const txt_ttl_max: u32 = 604800;
+const txt_list_limit: u32 = 3000;
 
 const ApiError = struct {
     Code: []const u8 = "",
@@ -65,6 +70,30 @@ const WriteResponse = struct {
         Error: ?ApiError = null,
         RecordId: i64 = 0,
     } = .{},
+};
+
+const ListTxtRequest = struct {
+    Domain: []const u8,
+    SubDomain: []const u8,
+    RecordType: []const u8 = "TXT",
+    RecordLine: []const u8 = default_line,
+    ErrorOnEmpty: []const u8 = "no",
+    Offset: u64,
+    Limit: u32 = txt_list_limit,
+};
+
+const CreateTxtRequest = struct {
+    Domain: []const u8,
+    SubDomain: []const u8,
+    RecordType: []const u8 = "TXT",
+    RecordLine: []const u8 = default_line,
+    Value: []const u8,
+    TTL: u32,
+};
+
+const DeleteTxtRequest = struct {
+    Domain: []const u8,
+    RecordId: i64,
 };
 
 const Api = struct {
@@ -428,6 +457,150 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return txt_default_ttl;
+    return @min(@max(ttl, txt_ttl_min), txt_ttl_max);
+}
+
+fn txtRecordMatches(record: Record, host: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.Type, "TXT")) return false;
+    if (!std.ascii.eqlIgnoreCase(record.Name, host)) return false;
+    if (!std.mem.eql(u8, record.Line, default_line)) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.Value), value);
+}
+
+fn findTxtZone(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+) ![]const u8 {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    return findZone(api, alloc, fqdn, configured_zone);
+}
+
+/// List TXT records for one host on the default line. The query is already
+/// restricted to the default line, and the response is filtered once more so
+/// records on other lines can never be considered for deletion.
+fn listTxtRecords(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    host: []const u8,
+) ![]Record {
+    var records: std.ArrayList(Record) = .empty;
+    var offset: u64 = 0;
+    var pages: usize = 0;
+    while (pages < 100) : (pages += 1) {
+        const body = try std.json.Stringify.valueAlloc(alloc, ListTxtRequest{
+            .Domain = zone,
+            .SubDomain = host,
+            .Offset = offset,
+        }, .{});
+        const response = try api.send("DescribeRecordList", body);
+        if (response.status < 200 or response.status >= 300) {
+            try api.check(response.status, null, "DescribeRecordList");
+        }
+        const list = try parseJson(RecordListResponse, alloc, response.body);
+        try api.check(response.status, list.Response.Error, "DescribeRecordList");
+        for (list.Response.RecordList) |record| {
+            if (!std.ascii.eqlIgnoreCase(record.Type, "TXT")) continue;
+            if (!std.ascii.eqlIgnoreCase(record.Name, host)) continue;
+            if (!std.mem.eql(u8, record.Line, default_line)) continue;
+            try records.append(alloc, record);
+        }
+        const count = list.Response.RecordList.len;
+        offset += count;
+        if (count == 0) break;
+        if (offset >= list.Response.RecordCountInfo.TotalCount) break;
+        if (count < txt_list_limit) break;
+    }
+    return records.toOwnedSlice(alloc);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        context.allocator,
+        context.now,
+        context.logger,
+    );
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try findTxtZone(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try listTxtRecords(&api, context.allocator, zone, host);
+    for (records) |record| {
+        if (txtRecordMatches(record, host, request.value)) return .unchanged;
+    }
+
+    const body = try std.json.Stringify.valueAlloc(context.allocator, CreateTxtRequest{
+        .Domain = zone,
+        .SubDomain = host,
+        .Value = request.value,
+        .TTL = effectiveTxtTtl(request.ttl_seconds),
+    }, .{});
+    const response = try api.send("CreateRecord", body);
+    if (response.status < 200 or response.status >= 300) {
+        try api.check(response.status, null, "CreateRecord");
+    }
+    const created = try parseJson(WriteResponse, context.allocator, response.body);
+    try api.check(response.status, created.Response.Error, "CreateRecord");
+    if (context.logger) |log| {
+        log.info("Tencent Cloud DNS: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(
+        context.entry,
+        context.client,
+        context.allocator,
+        context.now,
+        context.logger,
+    );
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try findTxtZone(&api, context.allocator, context.entry, fqdn);
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try listTxtRecords(&api, context.allocator, zone, host);
+    var removed = false;
+    for (records) |record| {
+        if (!txtRecordMatches(record, host, request.value)) continue;
+        const body = try std.json.Stringify.valueAlloc(context.allocator, DeleteTxtRequest{
+            .Domain = zone,
+            .RecordId = record.RecordId,
+        }, .{});
+        const response = try api.send("DeleteRecord", body);
+        if (response.status < 200 or response.status >= 300) {
+            try api.check(response.status, null, "DeleteRecord");
+        }
+        const deleted = try parseJson(WriteResponse, context.allocator, response.body);
+        try api.check(response.status, deleted.Response.Error, "DeleteRecord");
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Tencent Cloud DNS: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "tencentcloud",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_ttl_min,
+        .ttl_max = txt_ttl_max,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "TC3 authorization is deterministic" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -468,4 +641,45 @@ test "zone selection prefers the longest suffix" {
     _ = updateRecord;
     _ = updateFamily;
     _ = ipEqual;
+}
+
+test "tencentcloud TXT capabilities and TTL fallback" {
+    try std.testing.expectEqualStrings("tencentcloud", txt_ops.provider);
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 604800), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTxtTtl(1));
+    try std.testing.expectEqual(@as(u32, 604800), effectiveTxtTtl(1000000));
+}
+
+test "tencentcloud TXT parsing matches only the exact default-line value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const body =
+        \\{"Response":{"RequestId":"r","RecordCountInfo":{"TotalCount":3,"ListCount":3},"RecordList":[{"RecordId":1,"Value":"\"token-a\"","Type":"TXT","Name":"_acme-challenge","Line":"默认","TTL":600},{"RecordId":2,"Value":"token-a","Type":"TXT","Name":"_acme-challenge","Line":"电信","TTL":600},{"RecordId":3,"Value":"token-b","Type":"TXT","Name":"_acme-challenge","Line":"默认","TTL":600}]}}
+    ;
+    const list = try parseJson(RecordListResponse, alloc, body);
+    try std.testing.expect(txtRecordMatches(list.Response.RecordList[0], "_acme-challenge", "token-a"));
+    try std.testing.expect(!txtRecordMatches(list.Response.RecordList[1], "_acme-challenge", "token-a"));
+    try std.testing.expect(!txtRecordMatches(list.Response.RecordList[2], "_acme-challenge", "token-a"));
+    try std.testing.expect(txtRecordMatches(list.Response.RecordList[2], "_acme-challenge", "token-b"));
+}
+
+test "tencentcloud TXT create body keeps the raw value and default line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const body = try std.json.Stringify.valueAlloc(arena.allocator(), CreateTxtRequest{
+        .Domain = "example.com",
+        .SubDomain = "_acme-challenge",
+        .Value = "\"quoted\"",
+        .TTL = 600,
+    }, .{});
+    try std.testing.expectEqualStrings(
+        "{\"Domain\":\"example.com\",\"SubDomain\":\"_acme-challenge\",\"RecordType\":\"TXT\",\"RecordLine\":\"默认\",\"Value\":\"\\\"quoted\\\"\",\"TTL\":600}",
+        body,
+    );
 }

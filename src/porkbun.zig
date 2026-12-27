@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
 const http = @import("http.zig");
+const txt = @import("dns_txt.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
 
@@ -382,6 +383,165 @@ pub fn updateFamily(
 
     common.finalize(&outcome);
     return outcome;
+}
+
+const txt_min_ttl: u32 = 600;
+const txt_max_ttl: u32 = 86400;
+
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return 0;
+    return @min(@max(ttl, txt_min_ttl), txt_max_ttl);
+}
+
+fn txtRecordName(host: []const u8) []const u8 {
+    return if (std.mem.eql(u8, host, "@")) "" else host;
+}
+
+fn txtZoneFor(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+    logger: ?*Logger,
+) ![]const u8 {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const domains = if (configured_zone == null) try loadDomains(api, alloc) else &.{};
+    return selectZone(alloc, fqdn, configured_zone, domains, logger);
+}
+
+const CreateTxtRequest = struct {
+    name: []const u8,
+    type: []const u8 = "TXT",
+    content: []const u8,
+    ttl: u32,
+};
+
+fn createTxtRecord(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    host: []const u8,
+    value: []const u8,
+    ttl: u32,
+) !void {
+    const body = try std.json.Stringify.valueAlloc(
+        alloc,
+        CreateTxtRequest{
+            .name = txtRecordName(host),
+            .content = value,
+            .ttl = ttl,
+        },
+        .{},
+    );
+    const zone_segment = try common.percentEncode(alloc, zone, false);
+    const path = try std.fmt.allocPrint(alloc, "/dns/create/{s}", .{zone_segment});
+    const response = try api.send(.POST, path, body);
+    _ = try api.parse(response, "dns/create");
+}
+
+fn deleteTxtRecordById(
+    api: *Api,
+    alloc: Allocator,
+    zone: []const u8,
+    record_id: []const u8,
+) !void {
+    const zone_segment = try common.percentEncode(alloc, zone, false);
+    const id_segment = try common.percentEncode(alloc, record_id, false);
+    const path = try std.fmt.allocPrint(
+        alloc,
+        "/dns/delete/{s}/{s}",
+        .{ zone_segment, id_segment },
+    );
+    const response = try api.send(.POST, path, "{}");
+    _ = try api.parse(response, "dns/delete");
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(context.entry, context.client, context.allocator, context.logger);
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try txtZoneFor(
+        &api,
+        context.allocator,
+        context.entry,
+        fqdn,
+        context.logger,
+    );
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try retrieveRecords(&api, context.allocator, zone, host, "TXT");
+    for (records) |record| {
+        if (std.mem.eql(u8, txt.normalizeTxtContent(record.content), request.value)) {
+            return .unchanged;
+        }
+    }
+
+    try createTxtRecord(
+        &api,
+        context.allocator,
+        zone,
+        host,
+        request.value,
+        effectiveTxtTtl(request.ttl_seconds),
+    );
+    if (context.logger) |log| {
+        log.info("Porkbun: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    var api = try Api.init(context.entry, context.client, context.allocator, context.logger);
+    const fqdn = try common.normalizeName(context.allocator, request.fqdn);
+    const zone = try txtZoneFor(
+        &api,
+        context.allocator,
+        context.entry,
+        fqdn,
+        context.logger,
+    );
+    const host = try common.relativeHost(context.allocator, fqdn, zone);
+    const records = try retrieveRecords(&api, context.allocator, zone, host, "TXT");
+    var removed = false;
+    for (records) |record| {
+        if (!std.mem.eql(u8, txt.normalizeTxtContent(record.content), request.value)) continue;
+        try deleteTxtRecordById(&api, context.allocator, zone, record.id);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Porkbun: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "porkbun",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_min_ttl,
+        .ttl_max = txt_max_ttl,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
+test "Porkbun TXT capabilities and TTL handling" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 600), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 86400), txt_ops.cap.ttl_max);
+    try std.testing.expect(!txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 0), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(10));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(100000));
+    try std.testing.expectEqualStrings("", txtRecordName("@"));
+    try std.testing.expectEqualStrings("_acme-challenge", txtRecordName("_acme-challenge"));
 }
 
 test "Porkbun TTL parsing tolerates missing values" {

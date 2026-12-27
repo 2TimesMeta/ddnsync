@@ -6,9 +6,12 @@ const common = @import("provider_common.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
+const txt = @import("dns_txt.zig");
 
 const default_base = "https://api.v2.rainyun.com";
 const default_ttl: u32 = 300;
+const txt_min_ttl: u32 = 60;
+const txt_max_ttl: u32 = 28800;
 const domain_page_size: u64 = 100;
 const record_page_size: u64 = 100;
 
@@ -348,6 +351,18 @@ fn updateRecord(
     _ = try api.sendChecked(.PATCH, path, body, "update DNS record");
 }
 
+fn deleteRecord(
+    api: *Api,
+    alloc: Allocator,
+    domain_id: u64,
+    record_id: u64,
+) !void {
+    if (record_id == 0) return error.RainyunUnexpectedResponse;
+    const path = try std.fmt.allocPrint(alloc, "/product/domain/{d}/dns/", .{domain_id});
+    const body = try std.fmt.allocPrint(alloc, "{{\"record_id\":{d}}}", .{record_id});
+    _ = try api.sendChecked(.DELETE, path, body, "delete DNS record");
+}
+
 pub fn updateFamily(
     entry: *const config.DnsEntry,
     client: *std.http.Client,
@@ -468,6 +483,96 @@ pub fn updateFamily(
     return outcome;
 }
 
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return default_ttl;
+    return @min(@max(ttl, txt_min_ttl), txt_max_ttl);
+}
+
+fn isTxtMatch(record: Record, host: []const u8, value: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(record.type, "TXT")) return false;
+    if (!std.ascii.eqlIgnoreCase(record.line, "DEFAULT")) return false;
+    if (!hostMatches(record.host, host)) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.value), value);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const domains = try listDomains(&api, alloc);
+    const zone = try selectZone(alloc, fqdn, configured_zone, domains, context.logger);
+    const host = try common.relativeHost(alloc, fqdn, zone.fqdn);
+    const records = try listRecords(&api, alloc, zone.id, context.logger);
+
+    var paused_match = false;
+    for (records) |record| {
+        if (!isTxtMatch(record, host, request.value)) continue;
+        if (record.is_pause) {
+            paused_match = true;
+            continue;
+        }
+        return .unchanged;
+    }
+    if (paused_match) {
+        if (context.logger) |log| {
+            log.err("Rainyun: matching TXT record for {s} is paused", .{fqdn});
+        }
+        return error.RainyunPausedRecord;
+    }
+
+    const ttl = effectiveTxtTtl(request.ttl_seconds);
+    try createRecord(&api, alloc, zone.id, host, "TXT", request.value, ttl);
+    if (context.logger) |log| {
+        log.info("Rainyun: created TXT {s}", .{fqdn});
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const domains = try listDomains(&api, alloc);
+    const zone = try selectZone(alloc, fqdn, configured_zone, domains, context.logger);
+    const host = try common.relativeHost(alloc, fqdn, zone.fqdn);
+    const records = try listRecords(&api, alloc, zone.id, context.logger);
+
+    var removed = false;
+    for (records) |record| {
+        if (!isTxtMatch(record, host, request.value)) continue;
+        try deleteRecord(&api, alloc, zone.id, record.record_id);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("Rainyun: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "rainyun",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = txt_min_ttl,
+        .ttl_max = txt_max_ttl,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "Rainyun host, IP and TTL helpers" {
     try std.testing.expect(hostMatches("", "@"));
     try std.testing.expect(hostMatches("@", "@"));
@@ -477,4 +582,64 @@ test "Rainyun host, IP and TTL helpers" {
     try std.testing.expectEqual(@as(u32, 300), effectiveTtl(0, 0));
     try std.testing.expectEqual(@as(u32, 600), effectiveTtl(0, 600));
     try std.testing.expectEqual(@as(u32, 3600), effectiveTtl(3600, 600));
+}
+
+test "Rainyun TXT capability, TTL clamp and record matching" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 60), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 28800), txt_ops.cap.ttl_max);
+    try std.testing.expect(!txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 300), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 60), effectiveTxtTtl(10));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(600));
+    try std.testing.expectEqual(@as(u32, 28800), effectiveTxtTtl(100000));
+
+    const record = Record{
+        .record_id = 42,
+        .host = "_acme-challenge",
+        .value = "\"token-1\"",
+        .type = "TXT",
+        .line = "DEFAULT",
+    };
+    try std.testing.expect(isTxtMatch(record, "_acme-challenge", "token-1"));
+    try std.testing.expect(!isTxtMatch(record, "_acme-challenge", "token-2"));
+    var other_line = record;
+    other_line.line = "LTEL";
+    try std.testing.expect(!isTxtMatch(other_line, "_acme-challenge", "token-1"));
+    var other_type = record;
+    other_type.type = "A";
+    try std.testing.expect(!isTxtMatch(other_type, "_acme-challenge", "token-1"));
+    try std.testing.expect(!isTxtMatch(record, "_acme-challenge.www", "token-1"));
+}
+
+test "Rainyun PAT and API key authentication modes stay compatible" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer client.deinit();
+
+    const pat_entry = config.DnsEntry{
+        .credentials = try parseJson(
+            std.json.Value,
+            alloc,
+            "{\"api_key\":\"rainyun_pat_example\"}",
+        ),
+    };
+    const pat = try Api.init(&pat_entry, &client, alloc, null);
+    try std.testing.expectEqualStrings("Authorization", pat.auth_name);
+    try std.testing.expectEqualStrings("Bearer rainyun_pat_example", pat.auth_value);
+
+    const key_entry = config.DnsEntry{
+        .credentials = try parseJson(
+            std.json.Value,
+            alloc,
+            "{\"api_key\":\"legacy-api-key\"}",
+        ),
+    };
+    const key = try Api.init(&key_entry, &client, alloc, null);
+    try std.testing.expectEqualStrings("X-Api-Key", key.auth_name);
+    try std.testing.expectEqualStrings("legacy-api-key", key.auth_value);
 }

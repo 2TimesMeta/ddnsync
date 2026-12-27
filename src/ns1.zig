@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
 const common = @import("provider_common.zig");
+const txt = @import("dns_txt.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
@@ -10,6 +11,9 @@ const Logger = @import("logger.zig").Logger;
 const default_base = "https://api.nsone.net/v1";
 const default_ttl: u32 = 3600;
 const max_ttl: u32 = 86400;
+const txt_default_ttl: u32 = default_ttl;
+const txt_ttl_min: u32 = 1;
+const txt_ttl_max: u32 = max_ttl;
 
 const Zone = struct {
     name: []const u8 = "",
@@ -23,6 +27,10 @@ const ZoneRef = struct {
 
 const Answer = struct {
     answer: []const []const u8 = &.{},
+    meta: ?std.json.Value = null,
+    region: ?[]const u8 = null,
+    feeds: ?std.json.Value = null,
+    id: ?[]const u8 = null,
 };
 
 const Record = struct {
@@ -411,6 +419,240 @@ pub fn updateFamily(
     return outcome;
 }
 
+const TxtWriteBody = struct {
+    zone: []const u8,
+    domain: []const u8,
+    type: []const u8 = "TXT",
+    ttl: u32,
+    answers: []const Answer,
+};
+
+const TxtRemoval = struct {
+    answers: []Answer,
+    removed: usize,
+};
+
+fn effectiveTxtTtl(ttl: u32) u32 {
+    if (ttl == 0) return txt_default_ttl;
+    return @min(@max(ttl, txt_ttl_min), txt_ttl_max);
+}
+
+/// An existing RRset keeps its TTL when a TXT value is added or removed, so
+/// other values in the same RRset are not affected.
+fn txtRrsetTtl(request_ttl: u32, existing: ?Record) u32 {
+    if (existing) |record| {
+        if (record.ttl > 0) return record.ttl;
+    }
+    return effectiveTxtTtl(request_ttl);
+}
+
+/// TXT rdata may be wrapped in quotes or split into multiple character
+/// strings. Concatenate the normalized parts and require the whole value to
+/// match, so unrelated strings in the same answer are never treated as ours.
+fn txtRdataMatches(rdata: []const []const u8, value: []const u8) bool {
+    if (rdata.len == 0) return false;
+    var offset: usize = 0;
+    for (rdata) |raw| {
+        const part = txt.normalizeTxtContent(raw);
+        if (part.len > value.len - offset) return false;
+        if (!std.mem.eql(u8, part, value[offset .. offset + part.len])) return false;
+        offset += part.len;
+    }
+    return offset == value.len;
+}
+
+fn txtAnswerMatches(answer: Answer, value: []const u8) bool {
+    return txtRdataMatches(answer.answer, value);
+}
+
+fn recordHasTxtValue(record: Record, value: []const u8) bool {
+    for (record.answers) |answer| {
+        if (txtAnswerMatches(answer, value)) return true;
+    }
+    return false;
+}
+
+fn newTxtAnswer(alloc: Allocator, value: []const u8) !Answer {
+    const rdata = try alloc.dupe([]const u8, &.{value});
+    return .{ .answer = rdata };
+}
+
+fn appendTxtAnswer(alloc: Allocator, existing: []const Answer, value: []const u8) ![]Answer {
+    var answers: std.ArrayList(Answer) = .empty;
+    try answers.appendSlice(alloc, existing);
+    try answers.append(alloc, try newTxtAnswer(alloc, value));
+    return answers.toOwnedSlice(alloc);
+}
+
+fn removeTxtAnswers(alloc: Allocator, existing: []const Answer, value: []const u8) !TxtRemoval {
+    var answers: std.ArrayList(Answer) = .empty;
+    var removed: usize = 0;
+    for (existing) |answer| {
+        if (txtAnswerMatches(answer, value)) {
+            removed += 1;
+            continue;
+        }
+        try answers.append(alloc, answer);
+    }
+    return .{
+        .answers = try answers.toOwnedSlice(alloc),
+        .removed = removed,
+    };
+}
+
+fn buildTxtBody(
+    alloc: Allocator,
+    zone_fqdn: []const u8,
+    domain: []const u8,
+    ttl: u32,
+    answers: []const Answer,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, TxtWriteBody{
+        .zone = zone_fqdn,
+        .domain = domain,
+        .ttl = ttl,
+        .answers = answers,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn writeTxtRecord(
+    api: *Api,
+    alloc: Allocator,
+    method: std.http.Method,
+    zone_handle: []const u8,
+    zone_fqdn: []const u8,
+    domain: []const u8,
+    ttl: u32,
+    answers: []const Answer,
+    logger: ?*Logger,
+) !void {
+    const encoded_zone = try common.percentEncode(alloc, zone_handle, false);
+    const encoded_domain = try common.percentEncode(alloc, domain, false);
+    const path = try std.fmt.allocPrint(
+        alloc,
+        "/zones/{s}/{s}/TXT",
+        .{ encoded_zone, encoded_domain },
+    );
+    const body = try buildTxtBody(alloc, zone_fqdn, domain, ttl, answers);
+    const response = try api.sendPath(method, path, body);
+    try api.fail(response, if (method == .PUT) "create TXT record" else "update TXT record");
+    if (logger) |log| {
+        log.info("NS1: {s} TXT {s}", .{
+            if (method == .PUT) "created" else "updated", domain,
+        });
+    }
+}
+
+fn deleteTxtRecord(
+    api: *Api,
+    alloc: Allocator,
+    zone_handle: []const u8,
+    domain: []const u8,
+) !void {
+    const encoded_zone = try common.percentEncode(alloc, zone_handle, false);
+    const encoded_domain = try common.percentEncode(alloc, domain, false);
+    const path = try std.fmt.allocPrint(
+        alloc,
+        "/zones/{s}/{s}/TXT",
+        .{ encoded_zone, encoded_domain },
+    );
+    const response = try api.sendPath(.DELETE, path, null);
+    try api.fail(response, "delete TXT record");
+}
+
+fn resolveTxtZone(
+    api: *Api,
+    alloc: Allocator,
+    entry: *const config.DnsEntry,
+    fqdn: []const u8,
+    logger: ?*Logger,
+) !ZoneRef {
+    const creds: *const std.json.ObjectMap = switch (entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    const zones = if (configured_zone == null) try listZones(api, alloc) else &.{};
+    return selectZone(alloc, fqdn, configured_zone, zones, logger);
+}
+
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const zone = try resolveTxtZone(&api, alloc, context.entry, fqdn, context.logger);
+    const existing = try getRecord(&api, alloc, zone.handle, fqdn, "TXT");
+
+    if (existing) |record| {
+        if (recordHasTxtValue(record, request.value)) return .unchanged;
+    }
+
+    const answers = try appendTxtAnswer(
+        alloc,
+        if (existing) |record| record.answers else &.{},
+        request.value,
+    );
+    const ttl = txtRrsetTtl(request.ttl_seconds, existing);
+    try writeTxtRecord(
+        &api,
+        alloc,
+        if (existing == null) .PUT else .POST,
+        zone.handle,
+        zone.fqdn,
+        fqdn,
+        ttl,
+        answers,
+        context.logger,
+    );
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const zone = try resolveTxtZone(&api, alloc, context.entry, fqdn, context.logger);
+    const existing = try getRecord(&api, alloc, zone.handle, fqdn, "TXT");
+    const record = existing orelse return .missing;
+
+    const removal = try removeTxtAnswers(alloc, record.answers, request.value);
+    if (removal.removed == 0) return .missing;
+
+    if (removal.answers.len == 0) {
+        try deleteTxtRecord(&api, alloc, zone.handle, fqdn);
+        if (context.logger) |log| {
+            log.info("NS1: deleted TXT {s}", .{fqdn});
+        }
+    } else {
+        try writeTxtRecord(
+            &api,
+            alloc,
+            .POST,
+            zone.handle,
+            zone.fqdn,
+            fqdn,
+            txtRrsetTtl(request.ttl_seconds, existing),
+            removal.answers,
+            context.logger,
+        );
+    }
+    return .deleted;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "ns1",
+    .cap = .{
+        .mode = .rrset,
+        .supports_ttl = true,
+        .ttl_min = txt_ttl_min,
+        .ttl_max = txt_ttl_max,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "NS1 Link header parsing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -448,4 +690,64 @@ test "NS1 TTL and answer comparisons" {
     try std.testing.expectEqual(@as(usize, 2), result.count);
     try std.testing.expect(!result.matches);
     try std.testing.expect(ipEqual("2001:db8::1", "2001:DB8::1"));
+}
+
+test "NS1 TXT capabilities and TTL fallback" {
+    try std.testing.expectEqualStrings("ns1", txt_ops.provider);
+    try std.testing.expectEqual(txt.TxtMode.rrset, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 86400), txt_ops.cap.ttl_max);
+    try std.testing.expectEqual(@as(u32, 3600), effectiveTxtTtl(0));
+    try std.testing.expectEqual(@as(u32, 1), effectiveTxtTtl(1));
+    try std.testing.expectEqual(@as(u32, 86400), effectiveTxtTtl(100000));
+    const existing = Record{ .ttl = 7200 };
+    try std.testing.expectEqual(@as(u32, 7200), txtRrsetTtl(600, existing));
+    try std.testing.expectEqual(@as(u32, 600), txtRrsetTtl(600, null));
+}
+
+test "NS1 TXT matching handles quotes and split rdata" {
+    try std.testing.expect(txtRdataMatches(&.{"token-a"}, "token-a"));
+    try std.testing.expect(txtRdataMatches(&.{"\"token-a\""}, "token-a"));
+    try std.testing.expect(txtRdataMatches(&.{ "part-", "a" }, "part-a"));
+    try std.testing.expect(!txtRdataMatches(&.{ "token-a", "token-b" }, "token-a"));
+    try std.testing.expect(!txtRdataMatches(&.{}, "token-a"));
+    try std.testing.expect(!txtRdataMatches(&.{"token-a"}, "token-b"));
+}
+
+test "NS1 TXT merge preserves other answers and metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const meta = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"weight\":10}", .{});
+    const existing = [_]Answer{
+        .{ .answer = &.{"keep-token"}, .meta = meta, .region = "us-east" },
+        .{ .answer = &.{"other-token"} },
+    };
+    const record = Record{ .ttl = 3600, .answers = &existing };
+    try std.testing.expect(recordHasTxtValue(record, "keep-token"));
+    try std.testing.expect(!recordHasTxtValue(record, "new-token"));
+
+    const merged = try appendTxtAnswer(alloc, &existing, "new-token");
+    try std.testing.expectEqual(@as(usize, 3), merged.len);
+    try std.testing.expect(merged[0].meta != null);
+    try std.testing.expectEqualStrings("us-east", merged[0].region.?);
+    try std.testing.expectEqualStrings("other-token", merged[1].answer[0]);
+    try std.testing.expectEqualStrings("new-token", merged[2].answer[0]);
+
+    const removal = try removeTxtAnswers(alloc, merged, "new-token");
+    try std.testing.expectEqual(@as(usize, 1), removal.removed);
+    try std.testing.expectEqual(@as(usize, 2), removal.answers.len);
+    try std.testing.expect(removal.answers[0].meta != null);
+    try std.testing.expectEqualStrings("other-token", removal.answers[1].answer[0]);
+
+    const quoted = [_]Answer{.{ .answer = &.{"\"keep-token\""}, .meta = meta }};
+    const removal2 = try removeTxtAnswers(alloc, &quoted, "keep-token");
+    try std.testing.expectEqual(@as(usize, 1), removal2.removed);
+    try std.testing.expectEqual(@as(usize, 0), removal2.answers.len);
+
+    const body = try buildTxtBody(alloc, "example.com", "_acme-challenge.example.com", 3600, merged);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"weight\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"meta\":null") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"TXT\"") != null);
 }

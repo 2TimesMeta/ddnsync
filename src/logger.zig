@@ -39,6 +39,7 @@ pub const Logger = struct {
     level: Level,
     max_kb: u32,
     keep: u32,
+    mutex: Io.Mutex = .init,
 
     pub fn init(io: Io, gpa: Allocator, path: []const u8) Logger {
         return .{
@@ -53,11 +54,15 @@ pub const Logger = struct {
     }
 
     pub fn deinit(self: *Logger) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (self.file) |file| file.close(self.io);
         self.file = null;
     }
 
     pub fn configure(self: *Logger, level_name: []const u8, max_kb: u32, keep: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.level = parseLevel(level_name) orelse .info;
         self.max_kb = @min(max_kb, max_kb_limit);
         self.keep = @min(keep, max_keep_limit);
@@ -76,6 +81,8 @@ pub const Logger = struct {
     }
 
     fn log(self: *Logger, severity: Level, comptime fmt: []const u8, args: anytype) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (@backingInt(severity) < @backingInt(self.level)) return;
 
         var ts_buf: [32]u8 = undefined;

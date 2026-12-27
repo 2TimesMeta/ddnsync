@@ -6,10 +6,12 @@ const common = @import("provider_common.zig");
 const http = @import("http.zig");
 const version = @import("version.zig").version;
 const Logger = @import("logger.zig").Logger;
+const txt = @import("dns_txt.zig");
 
 const default_base = "https://api.dns.la";
 const default_ttl: u32 = 600;
 const page_size: u64 = 100;
+const type_txt: u32 = 16;
 
 const Domain = struct {
     id: std.json.Value = .null,
@@ -57,6 +59,26 @@ const RecordResponse = struct {
 const Envelope = struct {
     code: i64 = 0,
     msg: []const u8 = "",
+};
+
+const MeasuresData = struct {
+    minTTL: u32 = 0,
+};
+
+const MeasuresResponse = struct {
+    code: i64 = 0,
+    msg: []const u8 = "",
+    data: ?MeasuresData = null,
+};
+
+const TxtCreateRequest = struct {
+    domainId: []const u8,
+    type: u32,
+    host: []const u8,
+    data: []const u8,
+    ttl: u32,
+    groupId: []const u8,
+    lineId: []const u8,
 };
 
 const ZoneRef = struct {
@@ -231,6 +253,7 @@ fn hostMatches(record_host: []const u8, desired_host: []const u8) bool {
 fn typeNumber(record_type: []const u8) ?u32 {
     if (std.mem.eql(u8, record_type, "A")) return 1;
     if (std.mem.eql(u8, record_type, "AAAA")) return 28;
+    if (std.mem.eql(u8, record_type, "TXT")) return type_txt;
     return null;
 }
 
@@ -396,6 +419,57 @@ fn updateRecord(
     _ = try api.sendChecked(.PUT, "/api/record", body.items, "update DNS record");
 }
 
+fn effectiveTxtTtl(requested: u32, min_ttl: u32) u32 {
+    const base = if (requested == 0) default_ttl else requested;
+    return @max(base, min_ttl);
+}
+
+fn isTxtMatch(record: Record, host: []const u8, value: []const u8) bool {
+    if (record.type != type_txt) return false;
+    if (record.system) return false;
+    if (!hostMatches(record.host, host)) return false;
+    const on_default_line = record.lineId == null or record.lineId.?.len == 0;
+    if (!on_default_line) return false;
+    return std.mem.eql(u8, txt.normalizeTxtContent(record.data), value);
+}
+
+fn fetchMinTtl(api: *Api, alloc: Allocator, domain_id: []const u8) !u32 {
+    const path = try std.fmt.allocPrint(alloc, "/api/dnsMeasures?id={s}", .{domain_id});
+    const response = try api.sendChecked(.GET, path, null, "read domain limits");
+    const parsed = try parseJson(MeasuresResponse, alloc, response.body);
+    const data = parsed.data orelse return error.DnslaUnexpectedResponse;
+    return data.minTTL;
+}
+
+fn createTxtRecord(
+    api: *Api,
+    alloc: Allocator,
+    domain_id: []const u8,
+    host: []const u8,
+    value: []const u8,
+    ttl: u32,
+) !void {
+    const body = try std.json.Stringify.valueAlloc(
+        alloc,
+        TxtCreateRequest{
+            .domainId = domain_id,
+            .type = type_txt,
+            .host = host,
+            .data = value,
+            .ttl = ttl,
+            .groupId = "",
+            .lineId = "",
+        },
+        .{},
+    );
+    _ = try api.sendChecked(.POST, "/api/record", body, "create TXT record");
+}
+
+fn deleteTxtRecord(api: *Api, alloc: Allocator, id: []const u8) !void {
+    const path = try std.fmt.allocPrint(alloc, "/api/record?id={s}", .{id});
+    _ = try api.sendChecked(.DELETE, path, null, "delete TXT record");
+}
+
 pub fn updateFamily(
     entry: *const config.DnsEntry,
     client: *std.http.Client,
@@ -543,12 +617,101 @@ pub fn updateFamily(
     return outcome;
 }
 
+pub fn txtPresent(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const domains = try listDomains(&api, alloc);
+    const zone = try selectZone(alloc, fqdn, configured_zone, domains, context.logger);
+    const host = try common.relativeHost(alloc, fqdn, zone.fqdn);
+    const records = try listRecords(&api, alloc, zone.id, type_txt);
+
+    var disabled_match = false;
+    for (records) |record| {
+        if (!isTxtMatch(record, host, request.value)) continue;
+        if (record.disable) {
+            disabled_match = true;
+            continue;
+        }
+        return .unchanged;
+    }
+    if (disabled_match) {
+        if (context.logger) |log| {
+            log.err("DNSLA: matching TXT record for {s} is disabled", .{fqdn});
+        }
+        return error.DnslaRecordDisabled;
+    }
+
+    const min_ttl = fetchMinTtl(&api, alloc, zone.id) catch |err| blk: {
+        if (context.logger) |log| {
+            log.warn("DNSLA: failed to read domain min TTL, using safe default: {s}", .{
+                @errorName(err),
+            });
+        }
+        break :blk default_ttl;
+    };
+    const ttl = effectiveTxtTtl(request.ttl_seconds, min_ttl);
+    try createTxtRecord(&api, alloc, zone.id, host, request.value, ttl);
+    if (context.logger) |log| {
+        log.info("DNSLA: created TXT {s} (ttl {d})", .{ fqdn, ttl });
+    }
+    return .created;
+}
+
+pub fn txtCleanup(context: txt.TxtContext, request: txt.TxtRequest) anyerror!txt.TxtResult {
+    const alloc = context.allocator;
+    const fqdn = try common.normalizeName(alloc, request.fqdn);
+    const creds: *const std.json.ObjectMap = switch (context.entry.credentials) {
+        .object => |*obj| obj,
+        else => return error.InvalidCredentials,
+    };
+    const configured_zone = provider_meta.credentialString(creds, "zone");
+    var api = try Api.init(context.entry, context.client, alloc, context.logger);
+    const domains = try listDomains(&api, alloc);
+    const zone = try selectZone(alloc, fqdn, configured_zone, domains, context.logger);
+    const host = try common.relativeHost(alloc, fqdn, zone.fqdn);
+    const records = try listRecords(&api, alloc, zone.id, type_txt);
+
+    var removed = false;
+    for (records) |record| {
+        if (!isTxtMatch(record, host, request.value)) continue;
+        const record_id = (try valueToString(alloc, record.id)) orelse
+            return error.DnslaUnexpectedResponse;
+        try deleteTxtRecord(&api, alloc, record_id);
+        removed = true;
+        if (context.logger) |log| {
+            log.info("DNSLA: deleted TXT {s}", .{fqdn});
+        }
+    }
+    return if (removed) .deleted else .missing;
+}
+
+pub const txt_ops: txt.TxtOps = .{
+    .provider = "dnsla",
+    .cap = .{
+        .mode = .record,
+        .supports_ttl = true,
+        .ttl_min = 1,
+        .ttl_max = 4294967295,
+        .requires_zone = false,
+        .needs_api_credentials = true,
+    },
+    .present = txtPresent,
+    .cleanup = txtCleanup,
+};
+
 test "DNSLA type, host and ID helpers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     try std.testing.expectEqual(@as(?u32, 1), typeNumber("A"));
     try std.testing.expectEqual(@as(?u32, 28), typeNumber("AAAA"));
+    try std.testing.expectEqual(@as(?u32, 16), typeNumber("TXT"));
     try std.testing.expectEqual(@as(?u32, null), typeNumber("CNAME"));
     try std.testing.expect(hostMatches("", "@"));
     try std.testing.expect(hostMatches("@", "@"));
@@ -560,4 +723,41 @@ test "DNSLA type, host and ID helpers" {
     try std.testing.expect(valueIsEmptyId(.{ .string = "" }));
     try std.testing.expect(!valueIsEmptyId(.{ .string = "x" }));
     try std.testing.expect(ipEqual("2001:db8::1", "2001:DB8::1"));
+}
+
+test "DNSLA TXT capability, TTL floor and record matching" {
+    try std.testing.expectEqual(txt.TxtMode.record, txt_ops.cap.mode);
+    try std.testing.expect(txt_ops.cap.supports_ttl);
+    try std.testing.expectEqual(@as(u32, 1), txt_ops.cap.ttl_min);
+    try std.testing.expectEqual(@as(u32, 4294967295), txt_ops.cap.ttl_max);
+    try std.testing.expect(!txt_ops.cap.requires_zone);
+    try std.testing.expect(txt_ops.cap.needs_api_credentials);
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0, 0));
+    try std.testing.expectEqual(@as(u32, 600), effectiveTxtTtl(0, 300));
+    try std.testing.expectEqual(@as(u32, 900), effectiveTxtTtl(0, 900));
+    try std.testing.expectEqual(@as(u32, 300), effectiveTxtTtl(60, 300));
+    try std.testing.expectEqual(@as(u32, 1000), effectiveTxtTtl(1000, 300));
+    try std.testing.expectEqual(@as(u32, 4294967295), effectiveTxtTtl(4294967295, 300));
+
+    const record = Record{
+        .id = .{ .string = "85394988049110016" },
+        .host = "_acme-challenge",
+        .type = 16,
+        .data = "\"token\"",
+        .lineId = "",
+    };
+    try std.testing.expect(isTxtMatch(record, "_acme-challenge", "token"));
+    try std.testing.expect(!isTxtMatch(record, "_acme-challenge", "other"));
+    var other_line = record;
+    other_line.lineId = "line-1";
+    try std.testing.expect(!isTxtMatch(other_line, "_acme-challenge", "token"));
+    var system = record;
+    system.system = true;
+    try std.testing.expect(!isTxtMatch(system, "_acme-challenge", "token"));
+    var other_type = record;
+    other_type.type = 1;
+    try std.testing.expect(!isTxtMatch(other_type, "_acme-challenge", "token"));
+    var apex = record;
+    apex.host = "";
+    try std.testing.expect(isTxtMatch(apex, "@", "token"));
 }
