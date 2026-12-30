@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布
+
+- Cloudflare 更新记录时增加本地类型校验：响应中的 `type` 现在必须存在且与本次 `A`/`AAAA` 请求一致才会被执行 PATCH；混入的其他类型记录会被忽略并记录警告。同一 host 的 A 与 AAAA 在同一轮由双栈条目分别更新，不会用一族地址覆盖另一族记录。
+- 证书目录改为 `<config-dir>/certificates/<主域名下划线>/<任务ID>/`：外层按任务第一个域名命名（去掉 `*.`、转小写、`.` 换 `_`），同域名的多份证书通过任务 ID 使用不同子目录；旧的扁平 `<task-id>` 目录会在检查、写入或下载证书时自动迁移。
+- 新增 `cert download --id ID` 命令：在短生命周期 CLI 进程内生成 tar.gz 证书包并以 JSON 返回文件名与 base64；包含 `fullchain.pem`、`privkey.pem` 及存在的 `cert.pem`、`chain.pem`、`meta.json`。插件桥接新增 `cert_download`。
+- KoolCenter 页面：DNS 解析与证书标签隐藏全局保存按钮，新增、编辑、删除与启停条目/任务后自动保存并热重载；自动保存只提交 DNS/证书数据，不连带提交基础设置与 Webhook 的未保存表单，并保留这些表单与未保存修改提示。证书卡片不再显示服务器路径，改为提供包含私钥的 tar.gz 下载。基础设置与 Webhook 仍使用原保存按钮。
+
 ## 0.4.1
 
 - 新增 LiteSSL（亚数 TrustAsia）免费 CA 预设：生产 ACME 目录为 `https://acme.litessl.com/acme/v2/directory`，免费支持通配符与多域名，ACME 接入要求 EAB，不提供公开测试目录。

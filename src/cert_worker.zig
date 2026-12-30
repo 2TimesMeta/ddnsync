@@ -163,7 +163,8 @@ fn buildStatus(
         status.message = prev.message;
     }
     status.last_checked_at = now;
-    try cert_manager.setStatusPaths(allocator, config_path, &status);
+    const primary_domain = try cert_manager.primaryCertificateDomain(task);
+    try cert_manager.setStatusPaths(allocator, config_path, primary_domain, &status);
     return status;
 }
 

@@ -154,6 +154,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.CertificateTaskNotFound => "证书任务不存在",
         error.CertificateTaskDisabled => "证书任务已停用",
         error.CertificateDnsEntryMissing => "证书任务引用的 DNS 条目不存在",
+        error.CertificateArchiveUnavailable => "尚未找到可下载的证书文件",
         error.TermsOfServiceNotAgreed => "请先同意 CA 服务条款",
         error.NamecheapApiCredentialsRequired => "请填写 Namecheap API 用户、API Key、账号用户名和白名单 IP",
         error.DynadotApiKeyRequired => "请填写 Dynadot 旧版 Domain API Key",

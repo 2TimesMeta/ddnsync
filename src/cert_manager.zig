@@ -141,6 +141,33 @@ pub fn certificatesRoot(allocator: Allocator, config_path: []const u8) ![]u8 {
     return join(allocator, &.{ configBaseDir(config_path), "certificates" });
 }
 
+pub fn primaryCertificateDomain(task: *const config.CertificateTask) ![]const u8 {
+    if (task.domains.len == 0 or task.domains[0].len == 0) return error.MissingCertificateDomains;
+    return task.domains[0];
+}
+
+/// Build the outer directory name for a certificate task's primary domain:
+/// strip a leading wildcard label, lowercase, and replace dots with underscores.
+pub fn certificateDomainDirName(allocator: Allocator, domain: []const u8) ![]u8 {
+    var base = domain;
+    if (std.mem.startsWith(u8, base, "*.")) base = base[2..];
+    if (base.len == 0 or base[0] == '.' or base[base.len - 1] == '.') {
+        return error.InvalidCertificateDomain;
+    }
+
+    const out = try allocator.alloc(u8, base.len);
+    errdefer allocator.free(out);
+    for (base, 0..) |ch, index| {
+        out[index] = switch (ch) {
+            'a'...'z', '0'...'9', '-', '_' => ch,
+            'A'...'Z' => ch + ('a' - 'A'),
+            '.' => '_',
+            else => return error.InvalidCertificateDomain,
+        };
+    }
+    return out;
+}
+
 pub fn statusPath(allocator: Allocator, config_path: []const u8) ![]u8 {
     return join(allocator, &.{ configBaseDir(config_path), "acme", "status.json" });
 }
@@ -153,39 +180,114 @@ fn isSafeTaskId(id: []const u8) bool {
     return true;
 }
 
-pub fn certificateDir(allocator: Allocator, config_path: []const u8, task_id: []const u8) ![]u8 {
+pub fn certificateDir(
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) ![]u8 {
+    if (!isSafeTaskId(task_id)) return error.InvalidCertificateId;
+    const domain_dir = try certificateDomainDirName(allocator, primary_domain);
+    return join(allocator, &.{ configBaseDir(config_path), "certificates", domain_dir, task_id });
+}
+
+fn legacyCertificateDir(
+    allocator: Allocator,
+    config_path: []const u8,
+    task_id: []const u8,
+) ![]u8 {
     if (!isSafeTaskId(task_id)) return error.InvalidCertificateId;
     return join(allocator, &.{ configBaseDir(config_path), "certificates", task_id });
+}
+
+fn directoryExists(io: Io, path: []const u8) bool {
+    var dir = if (std.fs.path.isAbsolute(path))
+        Io.Dir.openDirAbsolute(io, path, .{}) catch return false
+    else
+        Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
+/// Move a pre-domain-layout `<certificates>/<task-id>/` directory into
+/// `<certificates>/<domain-dir>/<task-id>/` when the new location does not
+/// already exist. This keeps existing issued certificates usable after upgrade.
+pub fn migrateLegacyCertificateDir(
+    io: Io,
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) !void {
+    const new_dir = try certificateDir(allocator, config_path, primary_domain, task_id);
+    if (directoryExists(io, new_dir)) return;
+    const old_dir = try legacyCertificateDir(allocator, config_path, task_id);
+    if (!directoryExists(io, old_dir)) return;
+
+    if (std.fs.path.dirname(new_dir)) |domain_dir| {
+        try ensureDir(io, domain_dir, public_dir_mode);
+    }
+    if (std.fs.path.isAbsolute(old_dir) and std.fs.path.isAbsolute(new_dir)) {
+        try Io.Dir.renameAbsolute(old_dir, new_dir, io);
+    } else {
+        try Io.Dir.cwd().rename(old_dir, Io.Dir.cwd(), new_dir, io);
+    }
 }
 
 fn certificateFilePath(
     allocator: Allocator,
     config_path: []const u8,
+    primary_domain: []const u8,
     task_id: []const u8,
     file_name: []const u8,
 ) ![]u8 {
-    const dir = try certificateDir(allocator, config_path, task_id);
+    const dir = try certificateDir(allocator, config_path, primary_domain, task_id);
     return join(allocator, &.{ dir, file_name });
 }
 
-pub fn fullchainPath(allocator: Allocator, config_path: []const u8, task_id: []const u8) ![]u8 {
-    return certificateFilePath(allocator, config_path, task_id, "fullchain.pem");
+pub fn fullchainPath(
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) ![]u8 {
+    return certificateFilePath(allocator, config_path, primary_domain, task_id, "fullchain.pem");
 }
 
-pub fn privkeyPath(allocator: Allocator, config_path: []const u8, task_id: []const u8) ![]u8 {
-    return certificateFilePath(allocator, config_path, task_id, "privkey.pem");
+pub fn privkeyPath(
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) ![]u8 {
+    return certificateFilePath(allocator, config_path, primary_domain, task_id, "privkey.pem");
 }
 
-pub fn certPath(allocator: Allocator, config_path: []const u8, task_id: []const u8) ![]u8 {
-    return certificateFilePath(allocator, config_path, task_id, "cert.pem");
+pub fn certPath(
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) ![]u8 {
+    return certificateFilePath(allocator, config_path, primary_domain, task_id, "cert.pem");
 }
 
-pub fn chainPath(allocator: Allocator, config_path: []const u8, task_id: []const u8) ![]u8 {
-    return certificateFilePath(allocator, config_path, task_id, "chain.pem");
+pub fn chainPath(
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) ![]u8 {
+    return certificateFilePath(allocator, config_path, primary_domain, task_id, "chain.pem");
 }
 
-pub fn metaPath(allocator: Allocator, config_path: []const u8, task_id: []const u8) ![]u8 {
-    return certificateFilePath(allocator, config_path, task_id, "meta.json");
+pub fn metaPath(
+    allocator: Allocator,
+    config_path: []const u8,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) ![]u8 {
+    return certificateFilePath(allocator, config_path, primary_domain, task_id, "meta.json");
 }
 
 fn ensureDir(io: Io, path: []const u8, mode: Io.File.Permissions) !void {
@@ -200,10 +302,20 @@ fn ensureAcmeDirs(io: Io, config_path: []const u8, allocator: Allocator) !void {
     try ensureDir(io, accounts, private_dir_mode);
 }
 
-fn ensureCertificateDirs(io: Io, config_path: []const u8, allocator: Allocator, task_id: []const u8) !void {
+fn ensureCertificateDirs(
+    io: Io,
+    config_path: []const u8,
+    allocator: Allocator,
+    primary_domain: []const u8,
+    task_id: []const u8,
+) !void {
+    try migrateLegacyCertificateDir(io, allocator, config_path, primary_domain, task_id);
     const root = try certificatesRoot(allocator, config_path);
-    const dir = try certificateDir(allocator, config_path, task_id);
+    const dir = try certificateDir(allocator, config_path, primary_domain, task_id);
     try ensureDir(io, root, public_dir_mode);
+    if (std.fs.path.dirname(dir)) |domain_dir| {
+        try ensureDir(io, domain_dir, public_dir_mode);
+    }
     try ensureDir(io, dir, public_dir_mode);
 }
 
@@ -254,9 +366,10 @@ pub fn loadTaskMeta(
     allocator: Allocator,
     io: Io,
     config_path: []const u8,
+    primary_domain: []const u8,
     task_id: []const u8,
 ) !?CertificateMeta {
-    const path = try metaPath(allocator, config_path, task_id);
+    const path = try metaPath(allocator, config_path, primary_domain, task_id);
     const raw = util.readFile(io, allocator, path, max_state_size) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
@@ -355,12 +468,14 @@ pub fn inspectTask(
     now: i64,
 ) !Inspection {
     const directory_url = try resolveDirectoryUrl(task);
-    const full_path = try fullchainPath(allocator, config_path, task.id);
-    const key_path = try privkeyPath(allocator, config_path, task.id);
+    const primary_domain = try primaryCertificateDomain(task);
+    try migrateLegacyCertificateDir(io, allocator, config_path, primary_domain, task.id);
+    const full_path = try fullchainPath(allocator, config_path, primary_domain, task.id);
+    const key_path = try privkeyPath(allocator, config_path, primary_domain, task.id);
 
     var result = Inspection{};
     result.info = try readLeafInfo(allocator, io, full_path);
-    result.meta = try loadTaskMeta(allocator, io, config_path, task.id);
+    result.meta = try loadTaskMeta(allocator, io, config_path, primary_domain, task.id);
 
     const info = result.info orelse {
         result.needs_issue = true;
@@ -437,14 +552,15 @@ pub fn inspectTask(
 pub fn setStatusPaths(
     allocator: Allocator,
     config_path: []const u8,
+    primary_domain: []const u8,
     status: *TaskStatus,
 ) !void {
-    const dir = try certificateDir(allocator, config_path, status.id);
+    const dir = try certificateDir(allocator, config_path, primary_domain, status.id);
     status.output_dir = dir;
-    status.fullchain_path = try fullchainPath(allocator, config_path, status.id);
-    status.privkey_path = try privkeyPath(allocator, config_path, status.id);
-    status.cert_path = try certPath(allocator, config_path, status.id);
-    status.chain_path = try chainPath(allocator, config_path, status.id);
+    status.fullchain_path = try fullchainPath(allocator, config_path, primary_domain, status.id);
+    status.privkey_path = try privkeyPath(allocator, config_path, primary_domain, status.id);
+    status.cert_path = try certPath(allocator, config_path, primary_domain, status.id);
+    status.chain_path = try chainPath(allocator, config_path, primary_domain, status.id);
 }
 
 fn errorMessage(err: anyerror) []const u8 {
@@ -614,13 +730,14 @@ fn writeCertificateFiles(
     private_key_pem: []const u8,
     info: acme.CertificateInfo,
 ) !void {
-    try ensureCertificateDirs(io, config_path, allocator, task.id);
+    const primary_domain = try primaryCertificateDomain(task);
+    try ensureCertificateDirs(io, config_path, allocator, primary_domain, task.id);
     const parts = splitCertificatePem(certificate_pem) catch return error.InvalidCertificatePem;
-    const key_path = try privkeyPath(allocator, config_path, task.id);
-    const cert_path = try certPath(allocator, config_path, task.id);
-    const chain_path = try chainPath(allocator, config_path, task.id);
-    const full_path = try fullchainPath(allocator, config_path, task.id);
-    const meta_path = try metaPath(allocator, config_path, task.id);
+    const key_path = try privkeyPath(allocator, config_path, primary_domain, task.id);
+    const cert_path = try certPath(allocator, config_path, primary_domain, task.id);
+    const chain_path = try chainPath(allocator, config_path, primary_domain, task.id);
+    const full_path = try fullchainPath(allocator, config_path, primary_domain, task.id);
+    const meta_path = try metaPath(allocator, config_path, primary_domain, task.id);
 
     const fingerprint = try fingerprintHex(allocator, info.fingerprint_sha256);
     const meta = CertificateMeta{
@@ -894,12 +1011,32 @@ test "certificate paths are derived from the config directory" {
         try statusPath(allocator, "/koolshare/configs/ddnsync/config.json"),
     );
     try std.testing.expectEqualStrings(
-        "/koolshare/configs/ddnsync/certificates/abc123/fullchain.pem",
-        try fullchainPath(allocator, "/koolshare/configs/ddnsync/config.json", "abc123"),
+        "/koolshare/configs/ddnsync/certificates/domain_com/abc123/fullchain.pem",
+        try fullchainPath(allocator, "/koolshare/configs/ddnsync/config.json", "domain.com", "abc123"),
+    );
+    try std.testing.expectEqualStrings(
+        "/koolshare/configs/ddnsync/certificates/example_com/55a082f511232add/fullchain.pem",
+        try fullchainPath(allocator, "/koolshare/configs/ddnsync/config.json", "*.Example.com", "55a082f511232add"),
+    );
+    try std.testing.expectEqualStrings(
+        "/koolshare/configs/ddnsync/certificates/domain_com/feedfacecafebeef",
+        try certificateDir(allocator, "/koolshare/configs/ddnsync/config.json", "domain.com", "feedfacecafebeef"),
     );
     try std.testing.expectError(
         error.InvalidCertificateId,
-        certificateDir(allocator, "/tmp/config.json", "../escape"),
+        certificateDir(allocator, "/tmp/config.json", "domain.com", "../escape"),
+    );
+    try std.testing.expectError(
+        error.InvalidCertificateDomain,
+        certificateDir(allocator, "/tmp/config.json", "../escape", "abc123"),
+    );
+    try std.testing.expectEqualStrings(
+        "domain_com",
+        try certificateDomainDirName(allocator, "domain.com"),
+    );
+    try std.testing.expectEqualStrings(
+        "sub_example_com",
+        try certificateDomainDirName(allocator, "SUB.example.com"),
     );
 }
 
@@ -911,6 +1048,46 @@ test "certificate errors use certificate-specific network wording" {
     try std.testing.expectEqualStrings(
         "当前公网 IP 未加入 Namecheap API 白名单",
         errorMessage(error.NamecheapIpNotWhitelisted),
+    );
+}
+
+test "legacy flat certificate directories migrate under the primary domain" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const config_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/config.json",
+        .{tmp.sub_path[0..]},
+    );
+    const old_file = try std.fs.path.join(allocator, &.{
+        std.fs.path.dirname(config_path).?,
+        "certificates",
+        "abc123",
+        "fullchain.pem",
+    });
+    try util.writeFileAtomic(io, old_file, "LEGACY-CERT", public_mode);
+
+    try migrateLegacyCertificateDir(io, allocator, config_path, "domain.com", "abc123");
+    const new_file = try fullchainPath(allocator, config_path, "domain.com", "abc123");
+    try std.testing.expectEqualStrings(
+        "LEGACY-CERT",
+        try util.readFile(io, allocator, new_file, 64),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        util.readFile(io, allocator, old_file, 64),
+    );
+
+    // A second check is a no-op and keeps the migrated directory.
+    try migrateLegacyCertificateDir(io, allocator, config_path, "domain.com", "abc123");
+    try std.testing.expectEqualStrings(
+        "LEGACY-CERT",
+        try util.readFile(io, allocator, new_file, 64),
     );
 }
 
@@ -942,13 +1119,13 @@ test "certificate inspection reports validity, renewal window, and task changes"
     const key_pem = try private_key.privateKeyPem(allocator);
     try util.writeFileAtomic(
         io,
-        try fullchainPath(allocator, config_path, task.id),
+        try fullchainPath(allocator, config_path, "example.com", task.id),
         leaf_pem,
         public_mode,
     );
     try util.writeFileAtomic(
         io,
-        try privkeyPath(allocator, config_path, task.id),
+        try privkeyPath(allocator, config_path, "example.com", task.id),
         key_pem,
         private_mode,
     );
@@ -966,7 +1143,7 @@ test "certificate inspection reports validity, renewal window, and task changes"
     };
     try util.writeFileAtomic(
         io,
-        try metaPath(allocator, config_path, task.id),
+        try metaPath(allocator, config_path, "example.com", task.id),
         try std.json.Stringify.valueAlloc(allocator, meta, .{}),
         public_mode,
     );
@@ -982,7 +1159,7 @@ test "certificate inspection reports validity, renewal window, and task changes"
     try std.testing.expect(expired.needs_issue);
     try std.testing.expectEqualStrings("证书已过期", expired.reason);
 
-    const changed_domains = [_][]const u8{"other.example.com"};
+    const changed_domains = [_][]const u8{ "example.com", "other.example.com" };
     var changed = task;
     changed.domains = &changed_domains;
     const mismatch = try inspectTask(

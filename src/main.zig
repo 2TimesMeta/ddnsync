@@ -14,6 +14,7 @@ const error_text = @import("error_text.zig");
 const cert_ca = @import("cert_ca.zig");
 const cert_manager = @import("cert_manager.zig");
 const cert_worker = @import("cert_worker.zig");
+const cert_archive = @import("cert_archive.zig");
 const dns_txt_providers = @import("dns_txt_providers.zig");
 const Logger = @import("logger.zig").Logger;
 
@@ -86,7 +87,7 @@ fn printUsage(io: Io) !void {
         \\usage: ddnsync <command>
         \\  run --config PATH [--runtime-dir PATH] [--log PATH]
         \\  ctl status|update|reload [--runtime-dir PATH]
-        \\  cert status|request|issue [--config PATH] [--id ID] [--runtime-dir PATH]
+        \\  cert status|request|issue|download [--config PATH] [--id ID] [--runtime-dir PATH]
         \\  config init|validate|get|set [--config PATH] [--file PATH]
         \\  webhook test --file PATH
         \\  providers
@@ -208,6 +209,8 @@ fn cmdCert(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
         try cmdCertRequest(io, alloc, args);
     } else if (std.mem.eql(u8, sub, "issue")) {
         try cmdCertIssue(io, alloc, args);
+    } else if (std.mem.eql(u8, sub, "download")) {
+        try cmdCertDownload(io, alloc, args);
     } else {
         return error.UnknownCommand;
     }
@@ -289,6 +292,28 @@ fn cmdCertIssue(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
         .account_url = outcome.account_url,
     });
     if (!outcome.success) std.process.exit(1);
+}
+
+fn cmdCertDownload(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
+    const config_path = getOpt(args, &.{ "--config", "-c" }) orelse default_config_path;
+    const task_id = getOpt(args, &.{"--id"}) orelse return error.MissingCertificateId;
+    const raw = try util.readFile(io, alloc, config_path, max_config_size);
+    const cfg = try config.parseConfig(alloc, raw);
+    const task = findCertificateTask(&cfg, task_id) orelse return error.CertificateTaskNotFound;
+    const archive = try cert_archive.buildTaskArchive(alloc, io, config_path, task);
+    const encoded_len = std.base64.standard.Encoder.calcSize(archive.bytes.len);
+    const archive_b64 = try alloc.alloc(u8, encoded_len);
+    _ = std.base64.standard.Encoder.encode(archive_b64, archive.bytes);
+
+    const Response = struct {
+        ok: bool = true,
+        filename: []const u8,
+        archive_b64: []const u8,
+    };
+    try util.writeStdoutJson(io, alloc, Response{
+        .filename = archive.filename,
+        .archive_b64 = archive_b64,
+    });
 }
 
 fn cmdConfig(io: Io, alloc: Allocator, args: []const [:0]const u8) !void {
@@ -447,6 +472,7 @@ test {
     _ = @import("cert_ca.zig");
     _ = @import("cert_manager.zig");
     _ = @import("cert_worker.zig");
+    _ = @import("cert_archive.zig");
     _ = @import("dns_txt.zig");
     _ = @import("dns_txt_providers.zig");
     _ = @import("error_text.zig");

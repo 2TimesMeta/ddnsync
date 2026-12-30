@@ -59,7 +59,7 @@ ddnsync providers
 ddnsync interfaces
 ddnsync config init|validate|get|set [--config PATH] [--file PATH]
 ddnsync webhook test --file PATH
-ddnsync cert status|request|issue [--config PATH] [--id ID] [--runtime-dir PATH] [--log PATH]
+ddnsync cert status|request|issue|download [--config PATH] [--id ID] [--runtime-dir PATH] [--log PATH]
 ddnsync run --config PATH [--runtime-dir PATH] [--log PATH]
 ddnsync ctl status|update|reload [--runtime-dir PATH]
 ```
@@ -76,6 +76,7 @@ ddnsync ctl status|update|reload [--runtime-dir PATH]
 | `cert status` | 读取 `<config-dir>/acme/status.json`，返回各证书任务的最近状态、证书有效期与文件路径。 |
 | `cert request --id ID` | 在运行中的守护进程里排队一次证书申请或续期；要求任务已启用且已同意 CA 服务条款。请求写入 `<runtime-dir>/cert_requests/`，由后台证书 worker 异步处理。 |
 | `cert issue --id ID` | 同步执行一次证书签发，输出包含 `ok`、`success`、`code`、`message`、`not_before`、`not_after` 与 `account_url` 的 JSON；失败时退出码为 1。仅用于诊断或离线操作，运行中的 worker 可能同时处理同一任务。 |
+| `cert download --id ID` | 为已有证书任务按需生成 tar.gz 证书包，返回 `{"ok":true,"filename":"<域名目录>_<任务ID>.tar.gz","archive_b64":"..."}`。包内包含 `fullchain.pem`、`privkey.pem` 及存在的 `cert.pem`、`chain.pem`、`meta.json`；私钥权限为 `0600`。不修改配置或证书状态。 |
 | `run` | 前台运行守护进程；启动时立即执行一轮检测。 |
 | `ctl status` | 返回 `{ok, running, state}`；守护进程未运行时读取上次的状态文件。 |
 | `ctl update` | 请求守护进程立即执行一轮检测与同步；请求和本轮完成会写入 INFO 日志。 |
@@ -224,7 +225,7 @@ ddnsync ctl update --runtime-dir /tmp/ddnsync-rt
 - `ca`、`staging`、`directory_url`、`email`、`profile`：选择 CA 与账户参数。`directory_url` 留空时使用预置 CA 的官方目录；填写后覆盖默认目录。`profile` 原样透传给支持 ACME profile 的 CA。`staging=true` 仅对提供测试目录的预置 CA 有效。
 - `eab_kid`、`eab_hmac_key`：EAB 凭据，两项必须同时填写。`eab_hmac_key` 在 `config get` 中显示为 `********`，保存时保持该掩码可沿用原值。同一 ACME 目录的任务共享一个账户；EAB 只在首次创建该账户时使用，后续任务可以留空。
 - `dns_entry_id`：引用 `dns` 数组中的一个条目，用于写入和清理 `_acme-challenge` TXT 记录。除 Callback 外的 21 家 DNS 服务商均支持；Callback 不是 DNS 服务商，配置校验会拒绝引用它的证书任务。
-- `domains`：支持的证书域名，必须由所引用的 DNS 凭据管理。通配符只允许最左侧的一级形式（如 `*.example.com`），且不包含根域本身；需要同时覆盖根域和通配符时应分别填写。
+- `domains`：支持的证书域名，必须由所引用的 DNS 凭据管理。通配符只允许最左侧的一级形式（如 `*.example.com`），且不包含根域本身；需要同时覆盖根域和通配符时应分别填写。任务的第一个域名还决定证书外层目录名，见下文“本地文件与状态”。
 - `litessl` 预设单张证书最多 25 个域名（通配符按一个计），保存配置时会直接拒绝超过上限的任务；预设不支持 `staging=true`。LiteSSL 控制台如提供非生产或专属目录，请改用 `custom` 并填写控制台显示的 `directory_url`。其 EAB 的 HMAC 仅展示一次，控制台的用户级 IP 白名单启用时需放行路由器出口 IP。
 - `enabled`、`auto_renew`：任务启用后在守护进程运行时自动处理。`auto_renew=true` 时，缺少证书的任务会自动首次申请，已有证书在到期前约三分之一有效期（最多 30 天）进入续期窗口。`enabled=false` 不自动运行；`auto_renew=false` 只保留手动“立即申请/续期”。首次自动检查在守护进程启动后约 30 秒进行，之后每小时一次；失败后 6 小时内不会自动重试。
 - `terms_of_service_agreed`：必须为 `true` 才会调用 CA；页面默认不勾选，需要用户主动确认。
@@ -237,13 +238,17 @@ Namecheap 和 Dynadot 的 TXT 管理与 DDNS 更新使用不同凭据模式：
 本地文件与状态：
 
 - ACME 账户密钥与账户地址保存在 `<config-dir>/acme/accounts/`，按目录 URL 的 SHA-256 命名；密钥文件权限为 `0600`，目录为 `0700`。账户私钥不会写入 `config.json`。
-- 证书输出到 `<config-dir>/certificates/<task-id>/`：
+- 证书输出到 `<config-dir>/certificates/<primary-domain-dir>/<task-id>/`：
+  - 外层目录由任务 `domains` 的第一个域名决定：去掉开头的通配符 `*.`、转为小写，并把 `.` 替换为 `_`。例如 `example.com` 与 `*.Example.com` 都归入 `example_com`。多域名任务以第一个域名为准；修改第一个域名后，新证书会按新的域名目录保存。
+  - 子目录 `<task-id>` 是后端生成的 16 位十六进制任务 ID。同一主域名可以有多个证书任务，它们会自然落在不同的子目录中。
+  - 旧版本的扁平目录 `<config-dir>/certificates/<task-id>/` 会在检查证书、写入证书或下载时自动迁移到新的域名目录布局；如果新位置已有同名目录，则不会覆盖。
   - `fullchain.pem`：CA 返回的完整证书链；
   - `privkey.pem`：对应的 P-256 私钥，权限 `0600`；
   - `cert.pem`：叶证书；
   - `chain.pem`：中间证书链；
   - `meta.json`：任务域名、CA、目录、有效期、指纹与签发时间，供续期检查使用。
   输出目录权限为 `0755`，证书文件为 `0644`。需要读取私钥的其它服务应以具备权限的用户运行或自行复制并调整权限。
+- `cert download` 与插件页面的“下载 tar.gz”按任务生成一次性证书包；包内文件为扁平结构，归档在短生命周期命令进程内生成，不写入证书目录，也不会在守护进程中保留常驻缓冲。
 - 证书状态保存在 `<config-dir>/acme/status.json`；后台证书 worker 只在任务或证书状态变化时写入。
 - 后台 worker 通过 `<runtime-dir>/cert_requests/` 接收手动请求，轮询后会删除请求文件。
 - 签发时在内核中固定等待 60 秒再触发 ACME 验证；验证记录删除失败会记录警告并重试，但不会阻止已成功签发的证书写入。
@@ -569,7 +574,7 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 - `url` 检测和 HTTPS API 请求使用系统根证书。Zig 会读取常见的 `/etc/ssl/certs/ca-certificates.crt`；证书过期或缺失时请求会失败。
 - 未实现跳过证书校验、绑定指定出口网卡、自定义 IPv6 提取正则与 HTTP 代理。
 - 证书模块未实现 ARI（ACME Renewal Information）；续期按叶证书有效期约 1/3（最多 30 天）计算。DNS 传播采用固定 60 秒等待，不支持按服务商或任务自定义。
-- 证书任务只生成文件，不自动部署到路由器管理 HTTPS 或其它服务，不提供私钥下载、ACME 账户删除、任务删除时自动清理证书文件或自定义输出目录。
+- 证书任务只生成文件，不自动部署到路由器管理 HTTPS 或其它服务；插件页面可下载包含私钥的 tar.gz 证书包，下载后请妥善保管，但不支持 ACME 账户删除、任务删除时自动清理证书文件或自定义输出目录。
 - 公共 CA 的 CAA、域名验证可达性、EAB 申请资格、免费套餐配额与旧账户限制需由用户自行处理；私有 ACME 目录的 HTTPS 证书必须已被系统信任。
 - Namecheap 与 Dynadot 的 TXT 模式通过类型或整域写回保留其它记录；Namecheap API 需要固定 IP 白名单，Dynadot 旧 API 已计划退役，存在配额和速率限制。
 - HTTP 超时与自动重试目前是全局设置，不能按服务商单独覆盖；自动重试只作用于 GET / HEAD，写在 POST / PUT / PATCH 的请求不会自动重试。
@@ -591,7 +596,8 @@ Webhook 最终发送失败只写日志，不改变 DNS 同步结果。若请求�
 - 使用本地 Pebble ACME 服务完成端到端签发验证：账户注册、订单、DNS-01、CSR/finalize、证书链下载以及根域 + 通配符证书均成功；另使用启用 `externalAccountBindingRequired` 的 Pebble 配置，以 kid/HMAC 完成 EAB 账户注册并签发根域 + 通配符证书。证书管理器测试验证了账户文件、证书/私钥/链/元数据写入、续期窗口判断和过期判断。
 - 21 家 DNS 服务商的 TXT 适配器通过模块测试与注册表完整性测试，覆盖单记录、RRset 与整域写回的精确匹配、幂等和保留其它记录逻辑；未使用真实云账号逐家验证 TXT 写入。
 - 证书 worker 通过独立进程级测试：手动请求文件可被守护进程检测并处理；`auto_renew=true` 的任务在首次自动检查时也会处理；错误状态包含可读消息与失败码，并可被状态文件/CLI 读取。
-- 页面 Playwright 回归覆盖证书标签页、空状态、CA 预设与 LiteSSL 警告、表单校验、保存与后端 ID 分配、有效期/文件路径显示、编辑、手动申请请求和删除确认；原有 DNS、Webhook 与服务启停回归仍通过。LiteSSL 用例验证了生产目录提示、测试环境隐藏、EAB 提示、ZeroSSL 已移除以及 26 个域名时的上限拦截。
+- 此前的页面 Playwright 回归覆盖证书标签页、空状态、CA 预设与 LiteSSL 警告、表单校验、保存与后端 ID 分配、有效期、编辑、手动申请请求和删除确认。LiteSSL 用例验证了生产目录提示、测试环境隐藏、EAB 提示、ZeroSSL 已移除以及 26 个域名时的上限拦截。
+- 证书目录布局与下载改造由单元测试覆盖主域名目录规则、同域名不同任务 ID 的路径、旧扁平目录迁移、tar.gz 文件名与内容；`zig fmt --check` 与 `zig build test` 通过。本地 CLI 使用独立临时配置验证了 `cert download` 生成合法 tar.gz（包含证书、私钥与元数据，私钥模式 `0600`）以及旧布局自动迁移。KoolCenter 页面回归验证了 DNS/证书标签隐藏保存按钮、条目与证书任务增删改及启停自动保存并热重载、证书卡片不再显示路径、已签发证书可下载 tar.gz，且基础设置保存仍可用；跨标签用例还验证基础设置与 Webhook 存在未保存修改时，DNS 编辑和证书编辑的自动保存载荷仍使用已保存值，表单输入与未保存提示保留，点击全局保存后才提交这些表单。本次改造尚未在 TX-AX6000 上实机验证，也未使用真实公共 CA 或 DNS 账号重新签发证书。
 - `0.4.0` 的 aarch64 内核、页面与桥接脚本已部署到 TX-AX6000（MTK 平台，aarch64）：perp 守护单实例运行，旧日志保留，启动日志出现 v0.4.0 与证书自动续期 worker；目标机 `providers` 返回 4 个 CA 预设与 21 个 TXT 服务商，`cert status` 返回空任务，未知任务请求返回 `CertificateTaskNotFound`。现有生产配置校验和不变，未在目标机创建证书任务或向公共 CA 发起签发。
 - `0.4.1` 的 aarch64 内核与页面已部署到 TX-AX6000：perp 守护单实例运行，旧日志保留，启动日志出现 v0.4.1 与证书自动续期 worker；目标机 `providers` 返回 4 个 CA 预设（`letsencrypt`、`google-trust-services`、`litessl`、`custom`，已无 ZeroSSL）与 21 个 TXT 服务商，LiteSSL 预设包含生产目录、EAB 要求与 25 域名上限；`cert status` 返回空任务。现有生产配置校验和不变，未在目标机创建证书任务或向公共 CA 发起签发。
 - 尚未使用真实云账号和密钥对 22 家服务商逐一执行线上写入；不同套餐的 TTL 下限、限流、账号域名数量、权限和白名单差异需以真实服务商返回为准。
