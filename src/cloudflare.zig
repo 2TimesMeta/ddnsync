@@ -32,6 +32,7 @@ const ZoneList = struct {
 };
 
 const Record = struct {
+    type: []const u8,
     id: []const u8 = "",
     content: []const u8 = "",
     ttl: u32 = 1,
@@ -196,6 +197,10 @@ fn findZone(api: *Api, alloc: Allocator, domain: []const u8) ![]const u8 {
     return error.CloudflareZoneNotFound;
 }
 
+fn recordTypeMatches(record: Record, record_type: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(record.type, record_type);
+}
+
 fn updateRecord(
     api: *Api,
     alloc: Allocator,
@@ -218,25 +223,17 @@ fn updateRecord(
 
     const ttl_effective: u32 = if (ttl == 0) 1 else ttl;
 
-    if (list.result.len == 0) {
-        const body = try std.fmt.allocPrint(
-            alloc,
-            "{{\"type\":\"{s}\",\"name\":\"{s}\",\"content\":\"{s}\",\"ttl\":{d},\"proxied\":false}}",
-            .{ record_type, domain, ip, ttl_effective },
-        );
-        const create_path = try std.fmt.allocPrint(alloc, "/zones/{s}/dns_records", .{zone_id});
-        const create_response = try api.send(.POST, create_path, body, alloc);
-        try api.checkHttp(create_response.status, "create DNS record");
-        const status = try parseJson(ApiStatus, alloc, create_response.body);
-        try api.checkSuccess(status.success, status.errors, "create DNS record");
-        if (logger) |log| {
-            log.info("Cloudflare: created {s} {s} -> {s}", .{ record_type, domain, ip });
-        }
-        return true;
-    }
-
     var changed = false;
+    var matching_records: usize = 0;
+    var mismatched_records: usize = 0;
     for (list.result) |record| {
+        // Never PATCH a record whose type does not match the current request,
+        // even if the list endpoint returned mixed record types.
+        if (!recordTypeMatches(record, record_type)) {
+            mismatched_records += 1;
+            continue;
+        }
+        matching_records += 1;
         const content_same = std.mem.eql(u8, record.content, ip);
         const ttl_same = record.ttl == ttl_effective;
         if (content_same and ttl_same) continue;
@@ -261,7 +258,34 @@ fn updateRecord(
         }
     }
 
-    return changed;
+    if (mismatched_records > 0) {
+        if (logger) |log| {
+            log.warn("Cloudflare: ignored {d} record(s) with mismatched type while updating {s} {s}", .{
+                mismatched_records,
+                record_type,
+                domain,
+            });
+        }
+    }
+
+    if (matching_records > 0) return changed;
+
+    // No target-type record exists (including the case where the list only
+    // returned other record types): create one instead of modifying them.
+    const body = try std.fmt.allocPrint(
+        alloc,
+        "{{\"type\":\"{s}\",\"name\":\"{s}\",\"content\":\"{s}\",\"ttl\":{d},\"proxied\":false}}",
+        .{ record_type, domain, ip, ttl_effective },
+    );
+    const create_path = try std.fmt.allocPrint(alloc, "/zones/{s}/dns_records", .{zone_id});
+    const create_response = try api.send(.POST, create_path, body, alloc);
+    try api.checkHttp(create_response.status, "create DNS record");
+    const status = try parseJson(ApiStatus, alloc, create_response.body);
+    try api.checkSuccess(status.success, status.errors, "create DNS record");
+    if (logger) |log| {
+        log.info("Cloudflare: created {s} {s} -> {s}", .{ record_type, domain, ip });
+    }
+    return true;
 }
 
 pub fn updateFamily(
@@ -414,4 +438,42 @@ test "lowercase domain helper" {
         try common.lowerAscii(arena.allocator(), "Example.COM"),
     );
     _ = updateFamily;
+}
+
+test "cloudflare local type check separates same-host A and AAAA records" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const payload =
+        \\{"success":true,"errors":[],"result":[
+        \\  {"id":"a-record","type":"A","name":"dual.example.com","content":"203.0.113.10","ttl":60},
+        \\  {"id":"aaaa-record","type":"AAAA","name":"dual.example.com","content":"2001:db8::10","ttl":60},
+        \\  {"id":"txt-record","type":"TXT","name":"dual.example.com","content":"unrelated","ttl":60}
+        \\]}
+    ;
+    const list = try parseJson(RecordList, alloc, payload);
+
+    var matched_a = false;
+    var matched_aaaa = false;
+    for (list.result) |record| {
+        if (recordTypeMatches(record, "A")) {
+            try std.testing.expectEqualStrings("a-record", record.id);
+            matched_a = true;
+        } else if (recordTypeMatches(record, "AAAA")) {
+            try std.testing.expectEqualStrings("aaaa-record", record.id);
+            matched_aaaa = true;
+        }
+    }
+    try std.testing.expect(matched_a);
+    try std.testing.expect(matched_aaaa);
+    try std.testing.expect(recordTypeMatches(list.result[0], "a"));
+    try std.testing.expect(!recordTypeMatches(list.result[0], "AAAA"));
+    try std.testing.expect(!recordTypeMatches(list.result[1], "A"));
+    try std.testing.expect(!recordTypeMatches(list.result[2], "A"));
+
+    try std.testing.expectError(
+        error.MissingField,
+        parseJson(RecordList, alloc, "{\"success\":true,\"result\":[{\"id\":\"missing-type\"}]}"),
+    );
 }
