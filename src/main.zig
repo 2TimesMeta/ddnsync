@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const util = @import("util.zig");
+const compat_io = @import("compat_io.zig");
 const version = @import("version.zig").version;
 const config = @import("config.zig");
 const provider_meta = @import("provider_meta.zig");
@@ -29,9 +30,12 @@ const ErrorResponse = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    const alloc = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(alloc);
+    const compat = compat_io.CompatIo.init(init.io);
+    var compat_init = init;
+    compat_init.io = compat.io();
+    const io = compat_init.io;
+    const alloc = compat_init.arena.allocator();
+    const args = try compat_init.minimal.args.toSlice(alloc);
     if (args.len < 2) {
         try printUsage(io);
         return;
@@ -46,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    dispatch(init, alloc, args) catch |err| {
+    dispatch(compat_init, alloc, args) catch |err| {
         if (std.mem.eql(u8, cmd, "run")) {
             reportErrorToStderr(io, alloc, err);
         } else {
@@ -476,4 +480,5 @@ test {
     _ = @import("dns_txt.zig");
     _ = @import("dns_txt_providers.zig");
     _ = @import("error_text.zig");
+    _ = @import("compat_io.zig");
 }

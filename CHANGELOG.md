@@ -1,7 +1,8 @@
 # Changelog
 
-## 未发布
+## 0.4.2
 
+- 兼容 Linux `< 4.11` 旧内核（如华硕经典 HND AX/AC 机型 Linux 4.1 与 QCA RT-AX89X Linux 4.4）：新增 `compat_io` 与 `compat_stat.c` 包装 `std.Io` vtable，将 `dirCreateDirPath` / `dirCreateDirPathOpen` / `dirStat` / `dirStatFile` / `dirSetFilePermissions` / `fileStat` / `fileLength` 切换为基于 musl `fstat`/`fstatat`/`mkdirat`/`fchmodat`（在 `statx` 返回 `ENOSYS` 时自动回退传统系统调用），修复旧内核上 `config init` / `config set` / `run` 报 `error.Unexpected` 退出的问题。
 - Cloudflare 更新记录时增加本地类型校验：响应中的 `type` 现在必须存在且与本次 `A`/`AAAA` 请求一致才会被执行 PATCH；混入的其他类型记录会被忽略并记录警告。同一 host 的 A 与 AAAA 在同一轮由双栈条目分别更新，不会用一族地址覆盖另一族记录。
 - 证书目录改为 `<config-dir>/certificates/<主域名下划线>/<任务ID>/`：外层按任务第一个域名命名（去掉 `*.`、转小写、`.` 换 `_`），同域名的多份证书通过任务 ID 使用不同子目录；旧的扁平 `<task-id>` 目录会在检查、写入或下载证书时自动迁移。
 - 新增 `cert download --id ID` 命令：在短生命周期 CLI 进程内生成 tar.gz 证书包并以 JSON 返回文件名与 base64；包含 `fullchain.pem`、`privkey.pem` 及存在的 `cert.pem`、`chain.pem`、`meta.json`。插件桥接新增 `cert_download`。

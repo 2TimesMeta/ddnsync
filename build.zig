@@ -11,6 +11,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .strip = true,
     });
+    if (target.result.os.tag == .linux) {
+        mod.addCSourceFile(.{
+            .file = b.path("src/compat_stat.c"),
+            .flags = &.{"-std=c11"},
+        });
+    }
 
     const exe = b.addExecutable(.{
         .name = "ddnsync",
